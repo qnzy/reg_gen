@@ -3,7 +3,7 @@ control,enable,0,0,RW,1,Global enable
 control,mode,1,7,RW,0x3F,Mode field
 control,flags,8,15,W1C,0,Clearable flags
 status,data,0,15,RO,0,Status word
-status,pulse,,,POR,0,Read pulse
+status,,,,POR,0,Read pulse
 command,go,0,0,POW1,0,Go pulse
 command,stop,1,1,POW1,0,Stop pulse
 config,val,0,15,RW,0xBEEF,Config word

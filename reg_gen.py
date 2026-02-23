@@ -56,7 +56,7 @@ CSV FORMAT:
         status,error,1,1,RO,0,Error flag
         command,start,0,0,POW1,0,Pulse on write 1
         command,stop,1,1,POW1,0,Another pulse bit
-        irq_ack,clear,,,POR,0,Read pulse for IRQ ack
+        irq_ack,,,,POR,0,Read pulse for IRQ ack
         config,value,0,7,RW,0b10101010,Full 8-bit register
 
     Rules:
@@ -94,7 +94,8 @@ ACCESS MODES:
     POR (Pulse on Read):
         Whole-register side effect on read.
         Port:    output reg <reg>_rd_pulse_o
-        lsb and msb must be empty (range is always full register width).
+        field_name, lsb, and msb must be empty (POR is a register-level
+        attribute, not a field).
         Max one per register.
         Pulses high for 1 cycle on read. Does not affect read data.
         Can coexist with other fields (RO, RW, W1C).
@@ -285,9 +286,6 @@ def parse_csv(csv_file, data_width):
                 registers[reg_name] = Register(reg_name, data_width)
 
             field_name = (row.get('field_name') or '').strip()
-            if not field_name:
-                raise ValueError(f"Row {row_num}: field_name cannot be empty")
-
             access = (row.get('access') or '').strip()
             reset = (row.get('reset') or '0').strip()
 
@@ -295,7 +293,12 @@ def parse_csv(csv_file, data_width):
             msb_str = (row.get('msb') or '').strip()
 
             if access.upper() == 'POR':
-                # POR: lsb/msb must be empty (range is implicit)
+                # POR: field_name, lsb, msb must be empty (register-level)
+                if field_name:
+                    raise ValueError(
+                        f"Row {row_num}: POR fields must have empty "
+                        f"field_name (POR is a register-level attribute)"
+                    )
                 if lsb_str or msb_str:
                     raise ValueError(
                         f"Row {row_num}: POR fields must have empty "
@@ -303,7 +306,12 @@ def parse_csv(csv_file, data_width):
                     )
                 lsb = None
                 msb = None
+                field_name = 'rd_pulse'  # internal name, not user-visible
             else:
+                if not field_name:
+                    raise ValueError(
+                        f"Row {row_num}: field_name cannot be empty"
+                    )
                 try:
                     lsb = int(lsb_str)
                     msb = int(msb_str)

@@ -9,7 +9,7 @@ status,error,1,1,RO,0,Error flag
 command,start,0,0,POW1,0,Start pulse
 command,stop,1,1,POW1,0,Stop pulse
 irq_ack,ack_data,0,7,RO,0,IRQ source data
-irq_ack,clear,,,POR,0,Read pulse clears IRQs
+irq_ack,,,,POR,0,Read pulse clears IRQs
 config,value,0,7,RW,0xAA,Configuration byte
 version,major,0,3,RO,0,Major version (ext input)
 version,minor,4,7,RO,0,Minor version (ext input)
