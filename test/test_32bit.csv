@@ -8,6 +8,6 @@ status,hw_id,24,31,RO,0,Hardware ID
 command,go,0,0,POW1,0,Go pulse
 data,payload,0,31,RW,0xDEADBEEF,Data register
 events,irq_data,0,31,RO,0,IRQ source
-events,pulse,0,31,POR,0,Read pulse
+events,pulse,,,POR,0,Read pulse
 w1c_reg,flags,0,15,W1C,0,Clearable flags
 w1c_reg,count,16,31,RW,0,Counter

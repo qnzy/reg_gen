@@ -70,7 +70,7 @@ status,ready,0,0,RO,0,Ready flag
 status,flags,4,7,W1C,0,Interrupt flags
 command,start,0,0,POW1,0,Start pulse
 irq_ack,data,0,7,RO,0,IRQ source
-irq_ack,clear,0,7,POR,0,Read pulse
+irq_ack,clear,,,POR,0,Read pulse
 config,value,0,7,RW,0b10101010,Config byte
 ```
 
@@ -142,7 +142,8 @@ clock cycle when software reads the register.  Does not affect read
 data — it is an overlay that coexists with the register's data fields
 (RO, RW, W1C).
 
-Must cover the full register width (`lsb=0`, `msb=data_width-1`).
+The `lsb` and `msb` columns must be empty for POR fields (the range
+is always the full register width, set automatically by the generator).
 Maximum one POR field per register.
 
 ```
@@ -301,6 +302,7 @@ The generator validates and reports errors for:
 - Overlapping fields in the same register
 - POW1 not exactly 1 bit wide
 - POR not covering the full register width
+- POR with non-empty `lsb` or `msb`
 - Multiple POR fields in the same register
 - Empty `reg_name` on first field definition
 - Address overflow for given address width

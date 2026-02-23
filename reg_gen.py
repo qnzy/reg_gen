@@ -56,7 +56,7 @@ CSV FORMAT:
         status,error,1,1,RO,0,Error flag
         command,start,0,0,POW1,0,Pulse on write 1
         command,stop,1,1,POW1,0,Another pulse bit
-        irq_ack,clear,0,7,POR,0,Read pulse for IRQ ack
+        irq_ack,clear,,,POR,0,Read pulse for IRQ ack
         config,value,0,7,RW,0b10101010,Full 8-bit register
 
     Rules:
@@ -94,7 +94,7 @@ ACCESS MODES:
     POR (Pulse on Read):
         Whole-register side effect on read.
         Port:    output reg <reg>_rd_pulse_o
-        Must cover full register width [data_width-1:0].
+        lsb and msb must be empty (range is always full register width).
         Max one per register.
         Pulses high for 1 cycle on read. Does not affect read data.
         Can coexist with other fields (RO, RW, W1C).
@@ -145,12 +145,19 @@ class Field:
 
     def __init__(self, name, lsb, msb, access, reset, data_width):
         self.name = name
-        self.lsb = int(lsb)
-        self.msb = int(msb)
         self.access = access.upper()
+        self._data_width = data_width
+
+        # POR: bit range is always full register width
+        if self.access == 'POR':
+            self.lsb = 0
+            self.msb = data_width - 1
+        else:
+            self.lsb = int(lsb)
+            self.msb = int(msb)
+
         self.reset = self._parse_reset(reset)
         self.width = self.msb - self.lsb + 1
-        self._data_width = data_width
         self._validate()
 
     # ------------------------------------------------------------------
@@ -193,11 +200,6 @@ class Field:
         if self.access == 'POW1' and self.width != 1:
             raise ValueError(
                 f"Field '{self.name}': POW1 must be exactly 1 bit wide"
-            )
-        if self.access == 'POR' and (self.lsb != 0 or self.msb != dw - 1):
-            raise ValueError(
-                f"Field '{self.name}': POR must cover entire register "
-                f"[{dw - 1}:0]"
             )
         # Check reset value fits
         max_val = (1 << self.width) - 1
@@ -286,14 +288,29 @@ def parse_csv(csv_file, data_width):
             if not field_name:
                 raise ValueError(f"Row {row_num}: field_name cannot be empty")
 
-            try:
-                lsb = int((row.get('lsb') or '').strip())
-                msb = int((row.get('msb') or '').strip())
-            except ValueError:
-                raise ValueError(f"Row {row_num}: lsb/msb must be integers")
-
             access = (row.get('access') or '').strip()
             reset = (row.get('reset') or '0').strip()
+
+            lsb_str = (row.get('lsb') or '').strip()
+            msb_str = (row.get('msb') or '').strip()
+
+            if access.upper() == 'POR':
+                # POR: lsb/msb must be empty (range is implicit)
+                if lsb_str or msb_str:
+                    raise ValueError(
+                        f"Row {row_num}: POR fields must have empty "
+                        f"lsb and msb (range is always [0:{data_width-1}])"
+                    )
+                lsb = None
+                msb = None
+            else:
+                try:
+                    lsb = int(lsb_str)
+                    msb = int(msb_str)
+                except ValueError:
+                    raise ValueError(
+                        f"Row {row_num}: lsb/msb must be integers"
+                    )
 
             try:
                 field = Field(field_name, lsb, msb, access, reset, data_width)
