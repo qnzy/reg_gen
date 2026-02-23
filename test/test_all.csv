@@ -1,0 +1,15 @@
+reg_name,field_name,lsb,msb,access,reset,comments
+control,enable,0,0,RW,1,Global enable bit
+control,mode,1,3,RW,0x5,Operating mode
+,reserved0,4,6,RO,0,Reserved (reads as input)
+,irq_en,7,7,RW,0,Interrupt enable
+status,ready,0,0,RO,0,Ready flag
+status,error,1,1,RO,0,Error flag
+,irq_flags,4,7,W1C,0,Interrupt status bits
+command,start,0,0,POW1,0,Start pulse
+command,stop,1,1,POW1,0,Stop pulse
+irq_ack,ack_data,0,7,RO,0,IRQ source data
+irq_ack,clear,0,7,POR,0,Read pulse clears IRQs
+config,value,0,7,RW,0xAA,Configuration byte
+version,major,0,3,RO,0,Major version (ext input)
+version,minor,4,7,RO,0,Minor version (ext input)

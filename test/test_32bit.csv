@@ -1,0 +1,13 @@
+reg_name,field_name,lsb,msb,access,reset,comments
+control,enable,0,0,RW,0,Enable
+control,mode,1,7,RW,0x55,Mode field
+control,irq_mask,16,31,RW,0xFFFF,IRQ mask upper half
+status,flags,0,15,RO,0,Status flags
+status,version,16,23,RO,0,Version
+status,hw_id,24,31,RO,0,Hardware ID
+command,go,0,0,POW1,0,Go pulse
+data,payload,0,31,RW,0xDEADBEEF,Data register
+events,irq_data,0,31,RO,0,IRQ source
+events,pulse,0,31,POR,0,Read pulse
+w1c_reg,flags,0,15,W1C,0,Clearable flags
+w1c_reg,count,16,31,RW,0,Counter
