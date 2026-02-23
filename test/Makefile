@@ -13,8 +13,10 @@ VVP     = vvp
 CONFIGS = \
 	regs_8s_simple \
 	regs_8a_apb \
+	regs_8s_sync \
 	regs_32s_simple \
 	regs_32a_apb \
+	regs_32s_sync \
 	regs_16s_simple_base \
 	regs_16a_apb_stride
 
@@ -42,6 +44,14 @@ regs_8a_apb: test_all.csv
 	$(VVP) $@.sim | tee $@.log
 	@grep -q "PASS" $@.log
 
+# --- 8-bit sync ---
+regs_8s_sync: test_all.csv
+	@echo "==== 8-bit sync ===="
+	$(GEN) $< $@ --sync --testbench
+	$(IV) -o $@.sim $@.v $@_tb.v
+	$(VVP) $@.sim | tee $@.log
+	@grep -q "PASS" $@.log
+
 # --- 32-bit simple ---
 regs_32s_simple: test_32bit.csv
 	@echo "==== 32-bit simple ===="
@@ -54,6 +64,14 @@ regs_32s_simple: test_32bit.csv
 regs_32a_apb: test_32bit.csv
 	@echo "==== 32-bit APB ===="
 	$(GEN) $< $@ --data-width 32 --addr-width 12 --apb --testbench --c-header --vh-include
+	$(IV) -o $@.sim $@.v $@_tb.v
+	$(VVP) $@.sim | tee $@.log
+	@grep -q "PASS" $@.log
+
+# --- 32-bit sync ---
+regs_32s_sync: test_32bit.csv
+	@echo "==== 32-bit sync ===="
+	$(GEN) $< $@ --data-width 32 --addr-width 12 --sync --testbench
 	$(IV) -o $@.sim $@.v $@_tb.v
 	$(VVP) $@.sim | tee $@.log
 	@grep -q "PASS" $@.log

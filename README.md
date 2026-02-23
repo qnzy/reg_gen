@@ -33,6 +33,7 @@ python reg_gen.py <csv_file> <module_name> [options]
 | Option               | Default          | Description                                 |
 |----------------------|------------------|---------------------------------------------|
 | `--apb`              | off              | Generate APB slave instead of simple bus     |
+| `--sync`             | off              | Registered read output (simple only)         |
 | `--data-width W`     | 8                | Data bus width: 8, 16, or 32                |
 | `--base-addr ADDR`   | 0x00             | Base address (hex or decimal)               |
 | `--addr-width W`     | 8                | Address bus width in bits (1–32)            |
@@ -170,10 +171,15 @@ Active-low async reset.  Directly exposed write/read enable strobes.
 | `rd_en`             | in  | Read enable (1-cycle strobe)         |
 | `wdata[D-1:0]`      | in  | Write data                           |
 | `rdata[D-1:0]`      | out | Read data                            |
+| `rdata_valid`        | out | Read data valid (`--sync` only)      |
 
-The read path is purely combinational — `rdata` reflects whatever `addr`
-points at, regardless of `rd_en`.  The `rd_en` signal is only used to
-trigger POR side-effects.
+By default, the read path is purely combinational — `rdata` reflects
+whatever `addr` points at, regardless of `rd_en`.  The `rd_en` signal
+is only used to trigger POR side-effects.
+
+With `--sync`, `rdata` is registered: valid one clock cycle after
+`rd_en` is asserted, indicated by `rdata_valid` going high for one
+cycle.  Cannot be combined with `--apb`.
 
 ### APB (`--apb`)
 
@@ -325,8 +331,10 @@ the generator across 6 configurations:
 |-----------------------|------|-----------|------------------------|
 | `regs_8s_simple`      | 8    | simple    | + C header, Verilog include |
 | `regs_8a_apb`         | 8    | APB       | + C header, Verilog include |
+| `regs_8s_sync`        | 8    | sync      | rdata_valid timing     |
 | `regs_32s_simple`     | 32   | simple    | 12-bit addr, + headers |
 | `regs_32a_apb`        | 32   | APB       | 12-bit addr, + headers |
+| `regs_32s_sync`       | 32   | sync      | 12-bit addr            |
 | `regs_16s_simple_base`| 16   | simple    | base=0x20, 12-bit addr |
 | `regs_16a_apb_stride` | 16   | APB       | stride=4               |
 

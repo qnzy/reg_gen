@@ -17,10 +17,14 @@ Configurable data width (--data-width, default 8):
   (wdata/rdata or PWDATA/PRDATA) and the maximum field msb index.
 
 Simple interface read behavior:
-  The read path is purely combinational -- rdata is a function of addr
-  at all times, regardless of rd_en.  The rd_en signal is only used to
-  trigger side-effects (POR pulse generation).  The consumer can sample
-  rdata whenever addr is stable; no handshake is needed.
+  By default the read path is purely combinational -- rdata is a
+  function of addr at all times, regardless of rd_en.  The consumer
+  can sample rdata whenever addr is stable; no handshake is needed.
+
+  With --sync, the read data is registered: rdata is valid one clock
+  cycle after rd_en is asserted, indicated by the rdata_valid output.
+  This is useful when the register block sits on a longer timing path.
+  --sync cannot be combined with --apb.
 
 Address assignment:
   Registers are assigned addresses with a configurable stride.
@@ -113,6 +117,7 @@ COMMAND-LINE USAGE:
 
     Optional Arguments:
         --apb               Generate APB slave interface (default: simple)
+        --sync              Registered read output (simple only, adds rdata_valid)
         --data-width WIDTH  Data bus width: 8, 16, or 32 (default: 8)
         --base-addr ADDR    Base address (default: 0x00). Hex or decimal.
         --addr-width WIDTH  Address bus width in bits (default: 8, range: 1-32)
@@ -435,7 +440,7 @@ def _port_name(reg, field):
 # ============================================================================
 
 def generate_verilog(registers, module_name, addr_width, data_width, stride,
-                     apb=False):
+                     apb=False, sync=False):
     """Generate complete Verilog-2005 module.
 
     Args:
@@ -445,6 +450,7 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
         data_width:  data bus width in bits (8, 16, or 32)
         stride:      address stride in bytes
         apb:         if True, generate APB interface; else simple interface
+        sync:        if True, register the read data output (simple only)
 
     Returns:
         Complete Verilog source as a string.
@@ -469,7 +475,7 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
         RDATA   = 'rdata'
         WR_EN   = 'wr_en'
         RD_EN   = 'rd_en'
-        iface   = 'Simple'
+        iface   = 'Simple (sync)' if sync else 'Simple'
 
     dw = data_width
     dw_msb = dw - 1
@@ -500,6 +506,7 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
                          f"reset={_reset_literal(field)}")
     L.append("//")
     L.append("//==============================================================================")
+    L.append("`timescale 1ns / 1ps")
     L.append("")
 
     # ==================================================================
@@ -527,7 +534,11 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
         L.append(f"    input  wire               {WR_EN},")
         L.append(f"    input  wire               {RD_EN},")
         L.append(f"    input  wire [{dw_msb:>2d}:0]         {WDATA},")
-        L.append(f"    output wire [{dw_msb:>2d}:0]         {RDATA},")
+        if sync:
+            L.append(f"    output reg  [{dw_msb:>2d}:0]         {RDATA},")
+            L.append(f"    output reg                rdata_valid,")
+        else:
+            L.append(f"    output wire [{dw_msb:>2d}:0]         {RDATA},")
 
     L.append("")
     L.append("    // Register Field Ports")
@@ -826,7 +837,22 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
     L.append("        endcase")
     L.append("    end")
     L.append("")
-    L.append(f"    assign {RDATA} = rdata_mux;")
+
+    if sync and not apb:
+        # Registered read path: update rdata only on rd_en
+        L.append("    // Registered read output")
+        L.append(f"    always @(posedge {CLK} or negedge {RSTN}) begin")
+        L.append(f"        if (!{RSTN}) begin")
+        L.append(f"            {RDATA}     <= {dw}'h{0:0{(dw+3)//4}X};")
+        L.append(f"            rdata_valid <= 1'b0;")
+        L.append(f"        end else begin")
+        L.append(f"            rdata_valid <= {RD_EN};")
+        L.append(f"            if ({RD_EN})")
+        L.append(f"                {RDATA} <= rdata_mux;")
+        L.append(f"        end")
+        L.append(f"    end")
+    else:
+        L.append(f"    assign {RDATA} = rdata_mux;")
     L.append("")
 
     # ==================================================================
@@ -843,7 +869,7 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
 # ============================================================================
 
 def generate_testbench(registers, module_name, addr_width, data_width, stride,
-                       apb=False):
+                       apb=False, sync=False):
     """Generate a self-checking Verilog-2005 testbench.
 
     Tests performed:
@@ -854,6 +880,7 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
       - POW1 pulse generation and auto-clear
       - POR pulse on read and auto-clear
       - Undefined address reads as 0
+      - (sync mode) rdata_valid timing
 
     Returns:
         Testbench Verilog source as a string.
@@ -909,6 +936,8 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
         L.append(f"    reg                rd_en;")
         L.append(f"    reg  [{dw_msb:>2d}:0]       {WDATA};")
         L.append(f"    wire [{dw_msb:>2d}:0]       {RDATA};")
+        if sync:
+            L.append(f"    wire               rdata_valid;")
     L.append("")
 
     # Field port signals
@@ -966,6 +995,8 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
         inst_lines.append(f"        .rd_en(rd_en),")
         inst_lines.append(f"        .{WDATA}({WDATA}),")
         inst_lines.append(f"        .{RDATA}({RDATA}),")
+        if sync:
+            inst_lines.append(f"        .rdata_valid(rdata_valid),")
 
     for reg in registers:
         for field in reg.fields:
@@ -1063,8 +1094,12 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
         L.append(f"            {ADDR}  <= a;")
         L.append(f"            rd_en   <= 1'b1;")
         L.append(f"            @(posedge {CLK});")
-        L.append(f"            d = {RDATA};")
         L.append(f"            rd_en   <= 1'b0;")
+        if sync:
+            # rdata is registered: NBA at this edge updates it.
+            # Wait for NBAs to settle before sampling.
+            L.append(f"            #1;")
+        L.append(f"            d = {RDATA};")
         L.append(f"            #1;  // let NBAs settle")
         L.append(f"        end")
         L.append(f"    endtask")
@@ -1180,6 +1215,32 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
                 f'"{reg.name} reset value");'
             )
     L.append("")
+
+    # ------------------------------------------------------------------
+    # Test: rdata_valid timing (sync mode only)
+    # ------------------------------------------------------------------
+    if sync and not apb:
+        L.append("        // =========================================================")
+        L.append('        $display("--- Test: rdata_valid timing ---");')
+        L.append("        // =========================================================")
+        L.append(f"        // Wait for rdata_valid to deassert after any prior reads")
+        L.append(f"        @(posedge {CLK});")
+        L.append(f"        #1;")
+        L.append(f'        check_bit(rdata_valid, 1\'b0, "rdata_valid idle");')
+        # Do a read: rd_en on cycle N -> rdata_valid on cycle N+1
+        first_reg = registers[0]
+        addr_lit = _addr_literal(first_reg.address, addr_width)
+        L.append(f"        @(posedge {CLK});")
+        L.append(f"        {ADDR}  <= {addr_lit};")
+        L.append(f"        rd_en   <= 1'b1;")
+        L.append(f"        @(posedge {CLK});")
+        L.append(f"        rd_en   <= 1'b0;")
+        L.append(f"        #1;")
+        L.append(f'        check_bit(rdata_valid, 1\'b1, "rdata_valid asserted");')
+        L.append(f"        @(posedge {CLK});")
+        L.append(f"        #1;")
+        L.append(f'        check_bit(rdata_valid, 1\'b0, "rdata_valid deasserted");')
+        L.append("")
 
     # ------------------------------------------------------------------
     # Test: RW write and readback
@@ -1488,21 +1549,43 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
                 f'        check_bit({pname}, 1\'b0, '
                 f'"{reg.name} POR idle before read");'
             )
-            L.append(
-                f"        {rd_call}({addr_lit}, rd_data);"
-            )
-            # Pulse should be high after the read
-            L.append(
-                f'        check_bit({pname}, 1\'b1, '
-                f'"{reg.name} POR pulse high");'
-            )
-            # Next cycle: auto-clear
-            L.append(f"        @(posedge {CLK});")
-            L.append(f"        #1;")
-            L.append(
-                f'        check_bit({pname}, 1\'b0, '
-                f'"{reg.name} POR pulse auto-clear");'
-            )
+
+            if sync and not apb:
+                # In sync mode, bus_read returns after the pulse has
+                # already auto-cleared, so drive manually and check
+                # the pulse between edges.
+                L.append(f"        @(posedge {CLK});")
+                L.append(f"        {ADDR} <= {addr_lit};")
+                L.append(f"        rd_en  <= 1'b1;")
+                L.append(f"        @(posedge {CLK});")
+                L.append(f"        rd_en  <= 1'b0;")
+                L.append(f"        #1;")
+                L.append(
+                    f'        check_bit({pname}, 1\'b1, '
+                    f'"{reg.name} POR pulse high");'
+                )
+                L.append(f"        @(posedge {CLK});")
+                L.append(f"        #1;")
+                L.append(
+                    f'        check_bit({pname}, 1\'b0, '
+                    f'"{reg.name} POR pulse auto-clear");'
+                )
+            else:
+                L.append(
+                    f"        {rd_call}({addr_lit}, rd_data);"
+                )
+                # Pulse should be high after the read
+                L.append(
+                    f'        check_bit({pname}, 1\'b1, '
+                    f'"{reg.name} POR pulse high");'
+                )
+                # Next cycle: auto-clear
+                L.append(f"        @(posedge {CLK});")
+                L.append(f"        #1;")
+                L.append(
+                    f'        check_bit({pname}, 1\'b0, '
+                    f'"{reg.name} POR pulse auto-clear");'
+                )
         L.append("")
 
     # ------------------------------------------------------------------
@@ -1707,6 +1790,8 @@ def main():
                         help='Verilog module name')
     parser.add_argument('--apb', action='store_true',
                         help='Generate APB slave interface (default: simple)')
+    parser.add_argument('--sync', action='store_true',
+                        help='Registered read output (simple only, adds rdata_valid)')
     parser.add_argument('--data-width', type=int, default=8,
                         choices=VALID_DATA_WIDTHS,
                         help='Data bus width in bits (default: 8)')
@@ -1763,6 +1848,11 @@ def main():
         )
         sys.exit(1)
 
+    # Validate --sync + --apb
+    if args.sync and args.apb:
+        print("Error: --sync and --apb cannot be combined", file=sys.stderr)
+        sys.exit(1)
+
     output_file = args.output or f"{args.module_name}.v"
 
     try:
@@ -1770,13 +1860,13 @@ def main():
         assign_addresses(registers, base_addr, args.addr_width, stride)
         verilog = generate_verilog(
             registers, args.module_name, args.addr_width,
-            args.data_width, stride, apb=args.apb
+            args.data_width, stride, apb=args.apb, sync=args.sync
         )
 
         with open(output_file, 'w') as f:
             f.write(verilog)
 
-        iface = "APB" if args.apb else "simple"
+        iface = "APB" if args.apb else ("simple (sync)" if args.sync else "simple")
         print(f"Generated {output_file}: {len(registers)} registers, "
               f"{args.data_width}-bit {iface} interface")
 
@@ -1805,7 +1895,7 @@ def main():
             tb_file = args.testbench or f"{args.module_name}_tb.v"
             tb_content = generate_testbench(
                 registers, args.module_name, args.addr_width,
-                args.data_width, stride, apb=args.apb
+                args.data_width, stride, apb=args.apb, sync=args.sync
             )
             with open(tb_file, 'w') as f:
                 f.write(tb_content)
