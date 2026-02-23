@@ -66,11 +66,11 @@ reg_name,field_name,lsb,msb,access,reset,comments
 control,enable,0,0,RW,0,Enable bit
 control,mode,1,3,RW,0x5,3-bit mode field
 ,irq_en,7,7,RW,1,Inherits 'control' register
-status,ready,0,0,RO,0,Ready flag
+status,ready,0,0,RO,,Ready flag
 status,flags,4,7,W1C,0,Interrupt flags
 command,start,0,0,POW1,0,Start pulse
-irq_ack,data,0,7,RO,0,IRQ source
-irq_ack,,,,POR,0,Read pulse
+irq_ack,data,0,7,RO,,IRQ source
+irq_ack,,,,POR,,Read pulse
 config,value,0,7,RW,0b10101010,Config byte
 ```
 
@@ -83,6 +83,9 @@ Rules:
 - Fields within a register must not overlap (except POR, which is an
   overlay).
 - Registers are assigned addresses in order of first appearance.
+- RO fields: `reset` must be empty (no storage in register block).
+- POW1 fields: `reset` must be `0`.
+- POR rows: `field_name`, `lsb`, `msb`, and `reset` must all be empty.
 
 
 ## Access modes
@@ -90,7 +93,8 @@ Rules:
 ### RO — Read-Only
 
 External status inputs.  No storage inside the register block; the read
-mux connects directly to an input port.
+mux connects directly to an input port.  The `reset` column must be
+empty.
 
 ```
 Port:    input wire [w-1:0] <reg>_<field>_i
@@ -129,7 +133,7 @@ Self-clearing command strobes.  The output pulses high for exactly one
 clock cycle when software writes a 1 to the corresponding bit.  Always
 reads back as 0.  Multiple POW1 fields may coexist in the same register.
 
-Must be exactly 1 bit wide.
+Must be exactly 1 bit wide.  The `reset` column must be `0`.
 
 ```
 Port:    output reg  <reg>_<field>_p_o
@@ -142,9 +146,9 @@ clock cycle when software reads the register.  Does not affect read
 data — it is an overlay that coexists with the register's data fields
 (RO, RW, W1C).
 
-The `field_name`, `lsb`, and `msb` columns must all be empty for POR
-rows — POR is a register-level attribute, not a field.  The port name
-is always `<reg>_rd_pulse_o`.  Maximum one POR per register.
+The `field_name`, `lsb`, `msb`, and `reset` columns must all be empty
+for POR rows — POR is a register-level attribute, not a field.  The
+port name is always `<reg>_rd_pulse_o`.  Maximum one POR per register.
 
 ```
 Port:    output reg  <reg>_rd_pulse_o
@@ -301,7 +305,10 @@ The generator validates and reports errors for:
 - `lsb` > `msb`
 - Overlapping fields in the same register
 - POW1 not exactly 1 bit wide
-- POR with non-empty `field_name`, `lsb`, or `msb`
+- POR with non-empty `field_name`, `lsb`, `msb`, or `reset`
+- RO with non-empty `reset`
+- POW1 with `reset` ≠ 0
+- RW or W1C with empty `reset`
 - Multiple POR fields in the same register
 - Empty `reg_name` on first field definition
 - Address overflow for given address width

@@ -52,11 +52,11 @@ CSV FORMAT:
         control,enable,0,0,RW,0,Enable bit
         control,mode,1,3,RW,0x5,3-bit mode field
         ,interrupt_en,7,7,RW,1,Inherits 'control' register
-        status,ready,0,0,RO,0,Ready status flag
-        status,error,1,1,RO,0,Error flag
+        status,ready,0,0,RO,,Ready status flag
+        status,error,1,1,RO,,Error flag
         command,start,0,0,POW1,0,Pulse on write 1
         command,stop,1,1,POW1,0,Another pulse bit
-        irq_ack,,,,POR,0,Read pulse for IRQ ack
+        irq_ack,,,,POR,,Read pulse for IRQ ack
         config,value,0,7,RW,0b10101010,Full 8-bit register
 
     Rules:
@@ -65,13 +65,16 @@ CSV FORMAT:
     - First field definition must have a non-empty reg_name
     - lsb and msb are bit indices (0 to data_width-1), lsb <= msb
     - Reset values: decimal (10), hex (0x0A), or binary (0b1010)
+    - RO fields: reset must be empty (no storage)
+    - POW1 fields: reset must be 0
+    - POR rows: field_name, lsb, msb, and reset must all be empty
 
 ACCESS MODES:
 
     RO (Read-Only):
         External status inputs.
         Port:    input wire [w-1:0] <reg>_<field>_i
-        Reads from input port. No storage.
+        Reads from input port. No storage. Reset must be empty.
 
     RW (Read-Write):
         Configuration/control registers.
@@ -90,12 +93,13 @@ ACCESS MODES:
         Self-clearing command strobes. Must be exactly 1 bit wide.
         Port:    output reg <reg>_<field>_p_o
         Pulses high for 1 cycle when written with 1. Reads as 0.
+        Reset must be 0.
 
     POR (Pulse on Read):
         Whole-register side effect on read.
         Port:    output reg <reg>_rd_pulse_o
-        field_name, lsb, and msb must be empty (POR is a register-level
-        attribute, not a field).
+        field_name, lsb, msb, and reset must all be empty (POR is a
+        register-level attribute, not a field).
         Max one per register.
         Pulses high for 1 cycle on read. Does not affect read data.
         Can coexist with other fields (RO, RW, W1C).
@@ -287,26 +291,34 @@ def parse_csv(csv_file, data_width):
 
             field_name = (row.get('field_name') or '').strip()
             access = (row.get('access') or '').strip()
-            reset = (row.get('reset') or '0').strip()
+            reset_str = (row.get('reset') or '').strip()
 
             lsb_str = (row.get('lsb') or '').strip()
             msb_str = (row.get('msb') or '').strip()
 
-            if access.upper() == 'POR':
-                # POR: field_name, lsb, msb must be empty (register-level)
+            access_up = access.upper()
+
+            if access_up == 'POR':
+                # POR: field_name, lsb, msb, reset must be empty
                 if field_name:
                     raise ValueError(
-                        f"Row {row_num}: POR fields must have empty "
+                        f"Row {row_num}: POR must have empty "
                         f"field_name (POR is a register-level attribute)"
                     )
                 if lsb_str or msb_str:
                     raise ValueError(
-                        f"Row {row_num}: POR fields must have empty "
+                        f"Row {row_num}: POR must have empty "
                         f"lsb and msb (range is always [0:{data_width-1}])"
+                    )
+                if reset_str:
+                    raise ValueError(
+                        f"Row {row_num}: POR must have empty "
+                        f"reset (no storage)"
                     )
                 lsb = None
                 msb = None
-                field_name = 'rd_pulse'  # internal name, not user-visible
+                reset_str = '0'  # internal default, not user-visible
+                field_name = 'rd_pulse'  # internal name
             else:
                 if not field_name:
                     raise ValueError(
@@ -320,8 +332,41 @@ def parse_csv(csv_file, data_width):
                         f"Row {row_num}: lsb/msb must be integers"
                     )
 
+                if access_up == 'RO':
+                    if reset_str:
+                        raise ValueError(
+                            f"Row {row_num}: RO field '{field_name}' must "
+                            f"have empty reset (no storage)"
+                        )
+                    reset_str = '0'  # internal default
+                elif access_up == 'POW1':
+                    if not reset_str:
+                        raise ValueError(
+                            f"Row {row_num}: POW1 field '{field_name}' must "
+                            f"have reset = 0"
+                        )
+                    try:
+                        rst_val = int(reset_str, 0)
+                    except ValueError:
+                        raise ValueError(
+                            f"Row {row_num}: POW1 field '{field_name}' must "
+                            f"have reset = 0"
+                        )
+                    if rst_val != 0:
+                        raise ValueError(
+                            f"Row {row_num}: POW1 field '{field_name}' must "
+                            f"have reset = 0 (got {reset_str})"
+                        )
+                else:
+                    # RW, W1C: reset is required
+                    if not reset_str:
+                        raise ValueError(
+                            f"Row {row_num}: field '{field_name}' requires "
+                            f"a reset value"
+                        )
+
             try:
-                field = Field(field_name, lsb, msb, access, reset, data_width)
+                field = Field(field_name, lsb, msb, access, reset_str, data_width)
             except ValueError as e:
                 raise ValueError(f"Row {row_num}: {e}")
 
