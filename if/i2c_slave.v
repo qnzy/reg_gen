@@ -19,7 +19,8 @@
 // Register interface (reg_gen simple combinatorial):
 //   addr  [6:0]  — combinatorial, valid when wr_en or rd_en asserted
 //   wr_en        — one sys_clk pulse per written byte
-//   rd_en        — held high during read data phase
+//   rd_en        — one sys_clk pulse per byte read (on first byte and
+//                   on each do_inc cycle for subsequent bytes)
 //   wdata [7:0]
 //   rdata [7:0]  — combinatorial from register block
 // =============================================================================
@@ -111,6 +112,7 @@ reg [6:0] reg_addr;   // register pointer, auto-increments
 reg       rw_bit;     // RW bit captured from address frame
 reg       do_inc;     // deferred address increment flag
 reg       ack_next;   // set after bit 0 driven; next fall = ACK slot
+reg       rd_phase;   // internal: high while in read data phase
 reg [7:0] read_latch; // holds rdata stable while shifting out
 
 // ---------------------------------------------------------------------------
@@ -121,7 +123,7 @@ reg [7:0] read_latch; // holds rdata stable while shifting out
 // ---------------------------------------------------------------------------
 always @(posedge sys_clk or negedge rst_n) begin
     if (!rst_n)    read_latch <= 8'h00;
-    else if (rd_en) read_latch <= rdata;
+    else if (rd_phase) read_latch <= rdata;
 end
 
 // ---------------------------------------------------------------------------
@@ -136,18 +138,23 @@ always @(posedge sys_clk or negedge rst_n) begin
         rw_bit    <= 1'b0;
         do_inc    <= 1'b0;
         ack_next  <= 1'b0;
+        rd_phase  <= 1'b0;
         sda_oe    <= 1'b0;
         wr_en     <= 1'b0;
         rd_en     <= 1'b0;
         wdata     <= 8'h00;
     end else begin
         wr_en  <= 1'b0;
+        rd_en  <= 1'b0;
         do_inc <= 1'b0;
 
         // ---- Deferred address increment --------------------------------
         if (do_inc) begin
             if (reg_addr != ADDR_MAX)
                 reg_addr <= reg_addr + 1'b1;
+            // Pulse rd_en on the cycle addr updates so reg_gen sees a
+            // per-byte strobe at the new (post-increment) address.
+            if (rd_phase) rd_en <= 1'b1;
         end
 
         // ---- Bus conditions (priority over clocked state) --------------
@@ -156,12 +163,12 @@ always @(posedge sys_clk or negedge rst_n) begin
             state    <= ST_ADDR_DEV;
             bit_cnt  <= 3'd7;
             sda_oe   <= 1'b0;
-            rd_en    <= 1'b0;
+            rd_phase <= 1'b0;
             ack_next <= 1'b0;
         end else if (i2c_stop) begin
             state    <= ST_IDLE;
             sda_oe   <= 1'b0;
-            rd_en    <= 1'b0;
+            rd_phase <= 1'b0;
             ack_next <= 1'b0;
         end else begin
 
@@ -205,11 +212,11 @@ always @(posedge sys_clk or negedge rst_n) begin
                         sda_oe <= 1'b1;   // pull SDA low = ACK
                     if (scl_rise) begin
                         if (rw_bit) begin
-                            // Read path: reg pointer already set from a
-                            // prior write phase (or retained from last
-                            // transaction). Load first byte and go.
-                            rd_en  <= 1'b1;
-                            state  <= ST_READ_DATA;
+                            // Read path: pulse rd_en for first byte;
+                            // rd_phase tracks the read frame internally.
+                            rd_en    <= 1'b1;
+                            rd_phase <= 1'b1;
+                            state    <= ST_READ_DATA;
                             // bit_cnt already 7 from ADDR_DEV exit
                         end else begin
                             state <= ST_REG_ADDR;
@@ -316,15 +323,18 @@ always @(posedge sys_clk or negedge rst_n) begin
                         sda_oe <= 1'b0;   // keep released
                     if (scl_rise) begin
                         if (!sda_s) begin
-                            // ACK: master wants another byte
+                            // ACK: master wants another byte.
+                            // do_inc fires this cycle; addr increments next.
+                            // rd_en is pulsed in the deferred-increment block
+                            // so reg_gen sees the strobe when addr is valid.
                             do_inc  <= 1'b1;
                             state   <= ST_READ_DATA;
                             bit_cnt <= 3'd7;
-                            // read_latch refreshes next cycle via rd_en path
+                            // read_latch refreshes next cycle via rd_phase
                         end else begin
                             // NACK: master done; wait for STOP or repeated START
-                            rd_en <= 1'b0;
-                            state <= ST_IDLE;
+                            rd_phase <= 1'b0;
+                            state    <= ST_IDLE;
                         end
                     end
                 end

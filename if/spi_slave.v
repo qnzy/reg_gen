@@ -28,7 +28,8 @@
 // Register interface (reg_gen simple combinatorial):
 //   addr  [6:0]  — combinatorial from addr_reg; stable when wr_en pulses
 //   wr_en        — one sys_clk pulse per written byte
-//   rd_en        — held high for duration of read data phase
+//   rd_en        — one sys_clk pulse per byte read (on header decode
+//                   and on each do_inc cycle for subsequent bytes)
 //   wdata [7:0]
 //   rdata [7:0]  — combinatorial output from register block
 // =============================================================================
@@ -101,6 +102,7 @@ reg [6:0] addr_reg;
 // Deferred increment: pulse to advance addr_reg one cycle after byte-done,
 // ensuring addr_reg is stable on the same cycle as wr_en.
 reg       do_inc;
+reg       rd_phase;  // internal: high while in read data phase
 
 reg [7:0] shift_out;  // MISO shift register (read path)
 
@@ -119,24 +121,29 @@ always @(posedge sys_clk or negedge rst_n) begin
         rw_reg    <= 1'b0;
         addr_reg  <= 0;
         do_inc    <= 1'b0;
+        rd_phase  <= 1'b0;
         wr_en     <= 1'b0;
         rd_en     <= 1'b0;
         wdata     <= 0;
         miso      <= 1'b0;
     end else begin
         wr_en  <= 1'b0;
+        rd_en  <= 1'b0;
         do_inc <= 1'b0;
 
         // ---- Deferred address increment ----
         if (do_inc) begin
             if (addr_reg != ADDR_MAX)
                 addr_reg <= addr_reg + 1'b1;
+            // Pulse rd_en so reg_gen sees a per-byte strobe at the
+            // new (post-increment) address.
+            if (!rw_reg && hdr_done) rd_en <= 1'b1;
         end
 
         // ---- CS_N deasserted: reset ----
         if (csn_rise) begin
             hdr_done <= 1'b0;
-            rd_en    <= 1'b0;
+            rd_phase <= 1'b0;
             bit_cnt  <= 0;
             do_inc   <= 1'b0;   // cancel any pending increment
             miso     <= 1'b0;
@@ -154,7 +161,9 @@ always @(posedge sys_clk or negedge rst_n) begin
                     rw_reg   <= shift_in[6];
                     addr_reg <= {shift_in[5:0], mosi_s};
                     hdr_done <= 1'b1;
+                    // rd_en: one-cycle pulse; rd_phase tracks the read frame
                     rd_en    <= ~shift_in[6];
+                    rd_phase <= ~shift_in[6];
 
                 end else begin
                     // Data byte complete
@@ -171,7 +180,8 @@ always @(posedge sys_clk or negedge rst_n) begin
         end
 
         // ---- Refresh shift_out for read path ----
-        if (!csn_s && hdr_done && !rw_reg) begin
+        // Use rd_phase (internal level) not rd_en (now a pulse).
+        if (!csn_s && hdr_done && rd_phase) begin
             shift_out <= rdata;
         end
 
