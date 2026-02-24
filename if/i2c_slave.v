@@ -116,14 +116,15 @@ reg       rd_phase;   // internal: high while in read data phase
 reg [7:0] read_latch; // holds rdata stable while shifting out
 
 // ---------------------------------------------------------------------------
-// Read latch: refreshes every sys_clk while rd_en.
-// After do_inc fires reg_addr is updated; rdata is combinatorial so
-// read_latch captures the new byte within one sys_clk — well before
-// the first scl_fall of the next read byte.
+// Read latch: captures rdata once per byte on rd_en pulse.
+// rd_en fires when addr is valid (ST_ADDR_ACK for the first byte,
+// deferred-increment cycle for subsequent bytes).  Latching only on
+// rd_en prevents mid-byte tearing if an RO input changes between
+// scl_fall edges within the same byte.
 // ---------------------------------------------------------------------------
 always @(posedge sys_clk or negedge rst_n) begin
     if (!rst_n)    read_latch <= 8'h00;
-    else if (rd_phase) read_latch <= rdata;
+    else if (rd_en) read_latch <= rdata;
 end
 
 // ---------------------------------------------------------------------------
