@@ -1,6 +1,6 @@
-*.log
-*.sim
-*.v
-*.vh
-*.h
-*.vcd
+test/*.log
+test/*.sim
+test/*.v
+test/*.vh
+test/*.h
+test/*.vcd
