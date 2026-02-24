@@ -179,9 +179,12 @@ always @(posedge sys_clk or negedge rst_n) begin
             end
         end
 
-        // ---- Refresh shift_out for read path ----
-        // Use rd_phase (internal level) not rd_en (now a pulse).
-        if (!csn_s && hdr_done && rd_phase) begin
+        // ---- Latch read data once per byte ----
+        // rd_en pulses exactly when addr_reg is valid (header decode for
+        // byte 0; deferred-increment cycle for subsequent bytes), so
+        // shift_out is loaded with stable rdata and held for the full
+        // byte transmission.
+        if (rd_en) begin
             shift_out <= rdata;
         end
 
