@@ -47,14 +47,14 @@ CSV FORMAT:
         field_name  - Field name within the register
         lsb         - Least significant bit index (0 to data_width-1)
         msb         - Most significant bit index (0 to data_width-1)
-        access      - Access mode: RO, RW, W1C, POW1, or POR
+        access      - Access mode: RO, RW, RWE, W1C, POW1, or POR
         reset       - Reset value (decimal, hex 0x, or binary 0b)
         comments    - Optional human-readable notes
 
     Example CSV (8-bit):
         reg_name,field_name,lsb,msb,access,reset,comments
         control,enable,0,0,RW,0,Enable bit
-        control,mode,1,3,RW,0x5,3-bit mode field
+        control,mode,1,3,RWE,0x5,3-bit mode, HW-writable
         ,interrupt_en,7,7,RW,1,Inherits 'control' register
         status,ready,0,0,RO,,Ready status flag
         status,error,1,1,RO,,Error flag
@@ -85,6 +85,14 @@ ACCESS MODES:
         Port:    output reg [w-1:0] <reg>_<field>_o
         Flip-flops with async reset. Written by bus, readable.
 
+    RWE (Read-Write External):
+        RW registers also writable by hardware.
+        Ports:   output reg  [w-1:0] <reg>_<field>_o
+                 input  wire [w-1:0] <reg>_<field>_i
+                 input  wire         <reg>_<field>_we_n
+        Hardware write (we_n low) has priority over bus write.
+        One always block per field for independent we_n strobes.
+
     W1C (Write-1-to-Clear):
         Interrupt-style status flags.
         Ports:   output reg  [w-1:0] <reg>_<field>_o
@@ -106,7 +114,7 @@ ACCESS MODES:
         register-level attribute, not a field).
         Max one per register.
         Pulses high for 1 cycle on read. Does not affect read data.
-        Can coexist with other fields (RO, RW, W1C).
+        Can coexist with other fields (RO, RW, RWE, W1C).
 
 COMMAND-LINE USAGE:
     python reg_gen.py <csv_file> <module_name> [options]
@@ -146,7 +154,7 @@ from collections import OrderedDict
 # Data model
 # ============================================================================
 
-VALID_ACCESS = ('RO', 'RW', 'W1C', 'POW1', 'POR')
+VALID_ACCESS = ('RO', 'RW', 'RWE', 'W1C', 'POW1', 'POR')
 VALID_DATA_WIDTHS = (8, 16, 32)
 
 
@@ -426,7 +434,7 @@ def _port_name(reg, field):
     """Return the external port name for a field."""
     if field.access == 'RO':
         return f"{reg.name}_{field.name}_i"
-    elif field.access in ('RW', 'W1C'):
+    elif field.access in ('RW', 'RWE', 'W1C'):
         return f"{reg.name}_{field.name}_o"
     elif field.access == 'POW1':
         return f"{reg.name}_{field.name}_p_o"
@@ -506,6 +514,7 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
                          f"reset={_reset_literal(field)}")
     L.append("//")
     L.append("//==============================================================================")
+    L.append("")
     L.append("`timescale 1ns / 1ps")
     L.append("")
 
@@ -557,7 +566,7 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
                     port_lines.append(
                         f"    input  wire [{field.width-1:>2d}:0]         {pname},"
                     )
-            elif field.access in ('RW', 'W1C'):
+            elif field.access in ('RW', 'RWE', 'W1C'):
                 if field.width == 1:
                     port_lines.append(
                         f"    output reg                {pname},"
@@ -566,7 +575,7 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
                     port_lines.append(
                         f"    output reg  [{field.width-1:>2d}:0]         {pname},"
                     )
-                # W1C also gets a hardware-set input
+                # W1C: hardware-set input
                 if field.access == 'W1C':
                     set_name = f"{reg.name}_{field.name}_set_i"
                     if field.width == 1:
@@ -577,6 +586,21 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
                         port_lines.append(
                             f"    input  wire [{field.width-1:>2d}:0]         {set_name},"
                         )
+                # RWE: hardware-write data + active-low write enable
+                if field.access == 'RWE':
+                    hw_data = f"{reg.name}_{field.name}_i"
+                    hw_we   = f"{reg.name}_{field.name}_we_n"
+                    if field.width == 1:
+                        port_lines.append(
+                            f"    input  wire               {hw_data},"
+                        )
+                    else:
+                        port_lines.append(
+                            f"    input  wire [{field.width-1:>2d}:0]         {hw_data},"
+                        )
+                    port_lines.append(
+                        f"    input  wire               {hw_we},"
+                    )
             elif field.access == 'POW1':
                 port_lines.append(
                     f"    output reg                {pname},"
@@ -651,6 +675,53 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
         L.append("        end")
         L.append("    end")
         L.append("")
+
+    # ==================================================================
+    # RWE Logic (Sequential) - RW with external hardware write
+    # ==================================================================
+    rwe_fields_exist = any(
+        f.access == 'RWE' for reg in registers for f in reg.fields
+    )
+    if rwe_fields_exist:
+        L.append("    // =====================================================")
+        L.append("    // RWE Register Storage - HW write (we_n) has priority")
+        L.append("    // =====================================================")
+
+        # One always block per RWE field for independent we_n strobes
+        for reg in registers:
+            for field in reg.fields:
+                if field.access == 'RWE':
+                    oname = _port_name(reg, field)
+                    hw_data = f"{reg.name}_{field.name}_i"
+                    hw_we   = f"{reg.name}_{field.name}_we_n"
+                    addr_lit = _addr_literal(reg.address, addr_width)
+                    rst_lit = _reset_literal(field)
+
+                    L.append(
+                        f"    always @(posedge {CLK} or negedge {RSTN}) begin"
+                    )
+                    L.append(
+                        f"        if (!{RSTN})"
+                    )
+                    L.append(
+                        f"            {oname} <= {rst_lit};"
+                    )
+                    L.append(
+                        f"        else if (!{hw_we})"
+                    )
+                    L.append(
+                        f"            {oname} <= {hw_data};"
+                    )
+                    L.append(
+                        f"        else if ({WR_EN} && "
+                        f"{ADDR} == {addr_lit})"
+                    )
+                    L.append(
+                        f"            {oname} <= "
+                        f"{WDATA}{_bit_select(field)};"
+                    )
+                    L.append(f"    end")
+                    L.append("")
 
     # ==================================================================
     # W1C Logic (Sequential)
@@ -824,7 +895,7 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
             for field in data_fields:
                 if field.access == 'RO':
                     src = _port_name(reg, field)
-                elif field.access in ('RW', 'W1C'):
+                elif field.access in ('RW', 'RWE', 'W1C'):
                     src = _port_name(reg, field)
                 else:
                     continue  # POW1 reads as 0
@@ -873,8 +944,9 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
     """Generate a self-checking Verilog-2005 testbench.
 
     Tests performed:
-      - Reset values for all RW and W1C fields
-      - RW write and readback
+      - Reset values for all RW, RWE, and W1C fields
+      - RW/RWE write and readback
+      - RWE hardware write and simultaneous sw+hw (hw wins)
       - RO input passthrough
       - W1C hardware set, software clear, and simultaneous set+clear
       - POW1 pulse generation and auto-clear
@@ -949,7 +1021,7 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
                     L.append(f"    reg                {pname};")
                 else:
                     L.append(f"    reg  [{field.width-1:>2d}:0]       {pname};")
-            elif field.access in ('RW', 'W1C'):
+            elif field.access in ('RW', 'RWE', 'W1C'):
                 if field.width == 1:
                     L.append(f"    wire               {pname};")
                 else:
@@ -960,6 +1032,14 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
                         L.append(f"    reg                {sname};")
                     else:
                         L.append(f"    reg  [{field.width-1:>2d}:0]       {sname};")
+                if field.access == 'RWE':
+                    hw_data = f"{reg.name}_{field.name}_i"
+                    hw_we   = f"{reg.name}_{field.name}_we_n"
+                    if field.width == 1:
+                        L.append(f"    reg                {hw_data};")
+                    else:
+                        L.append(f"    reg  [{field.width-1:>2d}:0]       {hw_data};")
+                    L.append(f"    reg                {hw_we};")
             elif field.access == 'POW1':
                 L.append(f"    wire               {pname};")
             elif field.access == 'POR':
@@ -1005,6 +1085,11 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
             if field.access == 'W1C':
                 sname = f"{reg.name}_{field.name}_set_i"
                 inst_lines.append(f"        .{sname}({sname}),")
+            if field.access == 'RWE':
+                hw_data = f"{reg.name}_{field.name}_i"
+                hw_we   = f"{reg.name}_{field.name}_we_n"
+                inst_lines.append(f"        .{hw_data}({hw_data}),")
+                inst_lines.append(f"        .{hw_we}({hw_we}),")
 
     # Remove trailing comma
     if inst_lines:
@@ -1163,7 +1248,7 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
         L.append(f"        wr_en   = 1'b0;")
         L.append(f"        rd_en   = 1'b0;")
 
-    # Initialize all RO inputs and W1C set inputs to 0
+    # Initialize all RO inputs, W1C set inputs, RWE inputs to idle
     for reg in registers:
         for field in reg.fields:
             if field.access == 'RO':
@@ -1172,6 +1257,11 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
             elif field.access == 'W1C':
                 sname = f"{reg.name}_{field.name}_set_i"
                 L.append(f"        {sname} = {field.width}'h0;")
+            elif field.access == 'RWE':
+                hw_data = f"{reg.name}_{field.name}_i"
+                hw_we   = f"{reg.name}_{field.name}_we_n"
+                L.append(f"        {hw_data} = {field.width}'h0;")
+                L.append(f"        {hw_we} = 1'b1;  // inactive")
     L.append("")
 
     # Release reset
@@ -1194,7 +1284,7 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
         reset_val = 0
         has_readable = False
         for field in reg.fields:
-            if field.access == 'RW':
+            if field.access in ('RW', 'RWE'):
                 reset_val |= field.reset << field.lsb
                 has_readable = True
             elif field.access == 'W1C':
@@ -1205,7 +1295,7 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
                 has_readable = True
             # POW1 reads as 0, POR has no data effect
 
-        if has_readable or any(f.access in ('RW', 'W1C') for f in reg.fields):
+        if has_readable or any(f.access in ('RW', 'RWE', 'W1C') for f in reg.fields):
             addr_lit = _addr_literal(reg.address, addr_width)
             L.append(
                 f"        {rd_call}({addr_lit}, rd_data);"
@@ -1243,30 +1333,29 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
         L.append("")
 
     # ------------------------------------------------------------------
-    # Test: RW write and readback
+    # Test: RW/RWE write and readback
     # ------------------------------------------------------------------
-    rw_regs = [(reg, [f for f in reg.fields if f.access == 'RW'])
+    rw_regs = [(reg, [f for f in reg.fields if f.access in ('RW', 'RWE')])
                for reg in registers]
     rw_regs = [(r, fl) for r, fl in rw_regs if fl]
 
     if rw_regs:
         L.append("        // =========================================================")
-        L.append('        $display("--- Test: RW write and readback ---");')
+        L.append('        $display("--- Test: RW/RWE write and readback ---");')
         L.append("        // =========================================================")
 
         for reg, rw_fields in rw_regs:
             addr_lit = _addr_literal(reg.address, addr_width)
-            # Build a test pattern: set all RW bits to alternating pattern
+            # Build a test pattern: set all RW/RWE bits to all-ones
             wr_val = 0
             for field in rw_fields:
-                # Use all-ones for the field (max value)
                 field_max = (1 << field.width) - 1
                 wr_val |= field_max << field.lsb
 
-            # Also include W1C read-back and RO=0 in expected read
+            # Expected read: RW/RWE all-ones, W1C at reset, RO=0
             exp_val = 0
             for field in reg.fields:
-                if field.access == 'RW':
+                if field.access in ('RW', 'RWE'):
                     field_max = (1 << field.width) - 1
                     exp_val |= field_max << field.lsb
                 elif field.access == 'W1C':
@@ -1300,6 +1389,102 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
             L.append(
                 f'        check_val(rd_data, {dw}\'h{exp_val2:0{dw_hex}X}, '
                 f'"{reg.name} RW all-zeros");'
+            )
+        L.append("")
+
+    # ------------------------------------------------------------------
+    # Test: RWE hardware write
+    # ------------------------------------------------------------------
+    rwe_all = [(reg, f) for reg in registers for f in reg.fields
+               if f.access == 'RWE']
+
+    if rwe_all:
+        L.append("        // =========================================================")
+        L.append('        $display("--- Test: RWE hardware write ---");')
+        L.append("        // =========================================================")
+
+        rwe_regs_done = set()
+        for reg, field in rwe_all:
+            if reg.name in rwe_regs_done:
+                continue
+            rwe_regs_done.add(reg.name)
+
+            rwe_fields = [f for f in reg.fields if f.access == 'RWE']
+            addr_lit = _addr_literal(reg.address, addr_width)
+
+            # First: bus-write all-ones to set RW+RWE fields
+            bus_val = (1 << dw) - 1
+            L.append(
+                f"        {wr_call}({addr_lit}, {dw}'h{bus_val:0{dw_hex}X});"
+            )
+
+            # Hardware write with different pattern
+            for f in rwe_fields:
+                hw_data = f"{reg.name}_{f.name}_i"
+                hw_we   = f"{reg.name}_{f.name}_we_n"
+                hw_val = (1 << f.width) - 1 - f.reset  # different from bus_val
+                L.append(f"        {hw_data} = {f.width}'h{hw_val:X};")
+                L.append(f"        {hw_we} = 1'b0;")
+            L.append(f"        @(posedge {CLK});")
+            L.append(f"        #1;")
+            # Deassert after DUT has sampled
+            for f in rwe_fields:
+                hw_we = f"{reg.name}_{f.name}_we_n"
+                L.append(f"        {hw_we} = 1'b1;")
+            L.append(f"        @(posedge {CLK});")
+            L.append(f"        #1;")
+
+            # Read back - expect hardware-written value
+            exp_val = 0
+            for f in reg.fields:
+                if f.access == 'RWE':
+                    hw_val = (1 << f.width) - 1 - f.reset
+                    exp_val |= hw_val << f.lsb
+                elif f.access in ('RW',):
+                    # RW fields still have all-ones from the bus write
+                    exp_val |= ((1 << f.width) - 1) << f.lsb
+                elif f.access == 'W1C':
+                    exp_val |= f.reset << f.lsb
+            L.append(
+                f"        {rd_call}({addr_lit}, rd_data);"
+            )
+            L.append(
+                f'        check_val(rd_data, {dw}\'h{exp_val:0{dw_hex}X}, '
+                f'"{reg.name} RWE hw write");'
+            )
+
+            # Test: simultaneous bus + hw write (hw wins)
+            L.append(f"        // {reg.name}: simultaneous bus + hw write")
+            for f in rwe_fields:
+                hw_data = f"{reg.name}_{f.name}_i"
+                hw_we   = f"{reg.name}_{f.name}_we_n"
+                L.append(f"        {hw_data} = {f.width}'h{f.reset:X};")
+                L.append(f"        {hw_we} = 1'b0;")
+            # Bus write all-ones at the same time
+            L.append(
+                f"        {wr_call}({addr_lit}, {dw}'h{bus_val:0{dw_hex}X});"
+            )
+            for f in rwe_fields:
+                hw_we = f"{reg.name}_{f.name}_we_n"
+                L.append(f"        {hw_we} = 1'b1;")
+            L.append(f"        @(posedge {CLK});")
+            L.append(f"        #1;")
+
+            # Read back - expect hw value (reset), not bus value
+            exp_val2 = 0
+            for f in reg.fields:
+                if f.access == 'RWE':
+                    exp_val2 |= f.reset << f.lsb
+                elif f.access == 'RW':
+                    exp_val2 |= ((1 << f.width) - 1) << f.lsb
+                elif f.access == 'W1C':
+                    exp_val2 |= f.reset << f.lsb
+            L.append(
+                f"        {rd_call}({addr_lit}, rd_data);"
+            )
+            L.append(
+                f'        check_val(rd_data, {dw}\'h{exp_val2:0{dw_hex}X}, '
+                f'"{reg.name} RWE hw wins over bus");'
             )
         L.append("")
 
@@ -1691,7 +1876,7 @@ def generate_c_header(registers, module_name, data_width):
     for reg in registers:
         reset_val = 0
         for field in reg.fields:
-            if field.access in ('RW', 'W1C'):
+            if field.access in ('RW', 'RWE', 'W1C'):
                 reset_val |= field.reset << field.lsb
         name = f"{prefix}_{reg.name.upper()}_RST"
         L.append(f"#define {name:<40s} 0x{reset_val:0{(data_width+3)//4}X}")
@@ -1761,7 +1946,7 @@ def generate_vh_include(registers, module_name, addr_width, data_width):
     for reg in registers:
         reset_val = 0
         for field in reg.fields:
-            if field.access in ('RW', 'W1C'):
+            if field.access in ('RW', 'RWE', 'W1C'):
                 reset_val |= field.reset << field.lsb
         name = f"{module_name.upper()}_{reg.name.upper()}_RST"
         L.append(

@@ -13,6 +13,9 @@ python reg_gen.py regs.csv my_regs --testbench --c-header --vh-include
 # 32-bit APB slave
 python reg_gen.py regs.csv my_apb_regs --apb --data-width 32 --addr-width 12
 
+# Simple bus with registered read output
+python reg_gen.py regs.csv my_regs --sync --testbench
+
 # Run test suite (requires iverilog)
 cd test && make test
 ```
@@ -65,7 +68,7 @@ Example (8-bit):
 ```csv
 reg_name,field_name,lsb,msb,access,reset,comments
 control,enable,0,0,RW,0,Enable bit
-control,mode,1,3,RW,0x5,3-bit mode field
+control,mode,1,3,RWE,0x5,Mode with HW override
 ,irq_en,7,7,RW,1,Inherits 'control' register
 status,ready,0,0,RO,,Ready flag
 status,flags,4,7,W1C,0,Interrupt flags
@@ -111,6 +114,20 @@ available on the output port at all times.
 Port:    output reg [w-1:0] <reg>_<field>_o
 ```
 
+### RWE — Read-Write External
+
+Like RW, but hardware can also write.  A per-field active-low write
+enable (`we_n`) and data input (`_i`) are provided.  When `we_n` is
+asserted (low), the hardware data takes priority over a simultaneous
+bus write.  Each RWE field gets its own always block so `we_n` strobes
+are independent.
+
+```
+Ports:   output reg  [w-1:0] <reg>_<field>_o
+         input  wire [w-1:0] <reg>_<field>_i
+         input  wire         <reg>_<field>_we_n
+```
+
 ### W1C — Write-1-to-Clear
 
 Interrupt-style status flags.  Hardware sets bits via a dedicated
@@ -145,7 +162,7 @@ Port:    output reg  <reg>_<field>_p_o
 Whole-register side-effect on read.  The output pulses high for one
 clock cycle when software reads the register.  Does not affect read
 data — it is an overlay that coexists with the register's data fields
-(RO, RW, W1C).
+(RO, RW, RWE, W1C).
 
 The `field_name`, `lsb`, `msb`, and `reset` columns must all be empty
 for POR rows — POR is a register-level attribute, not a field.  The
@@ -198,6 +215,11 @@ signaling.
 | `PRDATA[D-1:0]`     | out | Read data                            |
 | `PREADY`            | out | Always 1 (zero wait-state)           |
 | `PSLVERR`           | out | Always 0 (no error reporting)        |
+
+`PSTRB` is not implemented.  This is permitted by the APB4 spec (PSTRB
+is optional), but it means every write is a full-width write.  Software
+must use full-word accesses; narrow writes (e.g. byte stores to a 32-bit
+slave) will overwrite adjacent fields with stale PWDATA bits.
 
 Internal write/read enables are derived as:
 
@@ -284,10 +306,15 @@ Tests performed:
 
 - **Reset values** — reads all registers immediately after reset,
   verifies against expected composite reset values.
-- **RW write/readback** — writes all-ones and all-zeros to each RW
-  register, reads back and verifies.
+- **rdata_valid timing** (sync mode only) — verifies `rdata_valid`
+  asserts one cycle after `rd_en` and deasserts the cycle after.
+- **RW/RWE write/readback** — writes all-ones and all-zeros to each
+  RW/RWE register, reads back and verifies.
+- **RWE hardware write** — drives `_i` and asserts `_we_n`, verifies
+  hardware data takes effect.  Then tests simultaneous bus + hardware
+  write and verifies hardware wins.
 - **RO passthrough** — drives RO input ports to all-ones and all-zeros,
-  reads register and verifies combinational passthrough.
+  reads register and verifies passthrough.
 - **W1C** — hardware set via `_set_i`, software clear via write-1,
   and simultaneous set+clear (verifies clear wins).
 - **POW1** — writes 1 to each POW1 bit, verifies pulse is high for
@@ -314,7 +341,7 @@ The generator validates and reports errors for:
 - POR with non-empty `field_name`, `lsb`, `msb`, or `reset`
 - RO with non-empty `reset`
 - POW1 with `reset` ≠ 0
-- RW or W1C with empty `reset`
+- RW, RWE, or W1C with empty `reset`
 - Multiple POR fields in the same register
 - Empty `reg_name` on first field definition
 - Address overflow for given address width
@@ -325,7 +352,7 @@ The generator validates and reports errors for:
 ## Test suite
 
 The `test/` directory contains a Makefile and CSV files that exercise
-the generator across 6 configurations:
+the generator across 8 configurations:
 
 | Config                | Data | Interface | Notes                  |
 |-----------------------|------|-----------|------------------------|
