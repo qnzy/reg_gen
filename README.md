@@ -385,6 +385,9 @@ test/
     test_all.csv        # 8-bit CSV with all access modes
     test_16bit.csv      # 16-bit CSV
     test_32bit.csv      # 32-bit CSV
+if/
+    i2c_slave.v         # I2C slave compatible with simple combinatorial registers
+    spi_slave.v         # SPI slave compatible with simple combinatorial registers
 ```
 
 Generated files (not checked in):
