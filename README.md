@@ -4,6 +4,8 @@ Generates synthesizable Verilog-2005 register blocks from a CSV description.
 One script, two bus interfaces, three data widths, with optional C headers,
 Verilog includes, and self-checking testbenches.
 
+This script is public domain / CC0.
+
 ## Quick start
 
 ```
