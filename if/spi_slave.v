@@ -23,13 +23,29 @@
 // These are protocol constants; parameterising them would break the framing.
 //
 // Timing:
-//   sys_clk >= 4 * sclk.  SPI inputs synchronised with 2-FF chains.
+//   sys_clk >= 6 * sclk REQUIRED; >= 8 * sclk recommended.
+//
+//   SPI inputs are synchronised with 2-FF chains, so a byte boundary
+//   takes 2 cycles (synchroniser) + 1 (edge detect) + 1 (address
+//   increment) + 1 (shift_out load) to propagate.  The next MISO bit is
+//   driven half an sclk period later, so the half period must cover
+//   that chain.  Below 6x the read path silently returns data shifted
+//   by one bit position; writes still work, so a write-only bring-up
+//   will not reveal it.  At exactly 5x the result depends on the
+//   sclk/sys_clk phase relationship -- it passes for some offsets and
+//   fails for others.  Verified by simulation over a phase sweep in
+//   test/spi_if_tb.v.
 //
 // Register interface (reg_gen simple combinatorial):
 //   addr  [6:0]  — combinatorial from addr_reg; stable when wr_en pulses
 //   wr_en        — one sys_clk pulse per written byte
-//   rd_en        — one sys_clk pulse per byte read (on header decode
-//                   and on each do_inc cycle for subsequent bytes)
+//   rd_en        — one sys_clk pulse per data byte actually transmitted,
+//                   asserted on that byte's first sclk rising edge.
+//                   Read data is prefetched separately (see below), so
+//                   rd_en is NOT pulsed for the speculative fetch at
+//                   addr+N after the final byte of a burst.  This keeps
+//                   read side effects (reg_gen POR) confined to the
+//                   addresses the master actually read.
 //   wdata [7:0]
 //   rdata [7:0]  — combinatorial output from register block
 // =============================================================================
@@ -103,11 +119,23 @@ reg [6:0] addr_reg;
 // ensuring addr_reg is stable on the same cycle as wr_en.
 reg       do_inc;
 reg       rd_phase;  // internal: high while in read data phase
+reg       prefetch;  // load shift_out from rdata (no external strobe)
 
 reg [7:0] shift_out;  // MISO shift register (read path)
 
 assign addr    = addr_reg;
-assign miso_oe = ~csn_s;
+
+// Output enable is driven from the raw cs_n pin, not the synchronised
+// copy, so the pad releases as soon as the master deselects us.  Using
+// csn_s would hold the driver on for 2-3 sys_clk after cs_n rises and
+// contend with the next slave on a shared MISO net.  There is no
+// metastability concern: this feeds a pad enable, not a flip-flop, and
+// the data path remains fully synchronised.  The rst_n term keeps the
+// pad released while the chip is in reset even if cs_n is held low.
+//
+// NOTE: this is a combinational input-to-output path and needs an STA
+// constraint (e.g. set_max_delay from cs_n to the pad OE).
+assign miso_oe = ~cs_n & rst_n;
 
 // ---------------------------------------------------------------------------
 // Main logic
@@ -122,22 +150,28 @@ always @(posedge sys_clk or negedge rst_n) begin
         addr_reg  <= 0;
         do_inc    <= 1'b0;
         rd_phase  <= 1'b0;
+        prefetch  <= 1'b0;
         wr_en     <= 1'b0;
         rd_en     <= 1'b0;
         wdata     <= 0;
         miso      <= 1'b0;
     end else begin
-        wr_en  <= 1'b0;
-        rd_en  <= 1'b0;
-        do_inc <= 1'b0;
+        wr_en    <= 1'b0;
+        rd_en    <= 1'b0;
+        do_inc   <= 1'b0;
+        prefetch <= 1'b0;
 
         // ---- Deferred address increment ----
         if (do_inc) begin
             if (addr_reg != ADDR_MAX)
                 addr_reg <= addr_reg + 1'b1;
-            // Pulse rd_en so reg_gen sees a per-byte strobe at the
-            // new (post-increment) address.
-            if (!rw_reg && hdr_done) rd_en <= 1'b1;
+            // Prefetch rdata at the new address.  MISO must present the
+            // MSB of the next byte on the falling edge immediately after
+            // this one, so the fetch cannot wait until we know whether
+            // the master will actually clock that byte out.  It carries
+            // no external strobe, so a speculative fetch past the end of
+            // a burst has no side effects on the register block.
+            if (rd_phase) prefetch <= 1'b1;
         end
 
         // ---- CS_N deasserted: reset ----
@@ -153,6 +187,13 @@ always @(posedge sys_clk or negedge rst_n) begin
         if (!csn_s && sclk_rise) begin
             shift_in <= {shift_in[6:0], mosi_s};
 
+            // First bit of a data byte in a read frame: this byte is
+            // definitely being transmitted, so strobe the register block
+            // now.  Doing it here rather than on the prefetch cycle is
+            // what keeps the trailing fetch side-effect free.
+            if (hdr_done && !rw_reg && bit_cnt == 3'd0)
+                rd_en <= 1'b1;
+
             if (bit_cnt == 3'd7) begin
                 bit_cnt <= 0;
 
@@ -161,8 +202,8 @@ always @(posedge sys_clk or negedge rst_n) begin
                     rw_reg   <= shift_in[6];
                     addr_reg <= {shift_in[5:0], mosi_s};
                     hdr_done <= 1'b1;
-                    // rd_en: one-cycle pulse; rd_phase tracks the read frame
-                    rd_en    <= ~shift_in[6];
+                    // Prefetch the first read byte; rd_phase tracks the frame.
+                    prefetch <= ~shift_in[6];
                     rd_phase <= ~shift_in[6];
 
                 end else begin
@@ -180,11 +221,11 @@ always @(posedge sys_clk or negedge rst_n) begin
         end
 
         // ---- Latch read data once per byte ----
-        // rd_en pulses exactly when addr_reg is valid (header decode for
-        // byte 0; deferred-increment cycle for subsequent bytes), so
+        // prefetch pulses exactly when addr_reg is valid (header decode
+        // for byte 0; deferred-increment cycle for subsequent bytes), so
         // shift_out is loaded with stable rdata and held for the full
         // byte transmission.
-        if (rd_en) begin
+        if (prefetch) begin
             shift_out <= rdata;
         end
 

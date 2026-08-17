@@ -14,7 +14,16 @@
 //   sda_oe=0 → pad released        (transmitting 1 / NACK / idle)
 //   sda_out is wired to 0; OE alone controls the line.
 //
-// Timing: sys_clk >= 4 * scl.  All I2C inputs 2-FF synchronised.
+// Timing: sys_clk >= 8 * scl REQUIRED; >= 10 * scl recommended.
+//
+//   All I2C inputs are 2-FF synchronised.  Driving SDA in response to an
+//   SCL edge costs 2 cycles (synchroniser) + 1 (edge detect) + 1 (sda_oe
+//   register) ~= 4 sys_clk, and that must fit inside the SCL low phase
+//   so the level is valid before the master samples on the rising edge.
+//   The low phase is half an SCL period, hence SCL period >= 8 sys_clk.
+//   Below this the slave misses its ACK slot and the transaction fails
+//   at the device-address byte -- a loud failure, unlike the SPI case.
+//   Verified by simulation over a phase sweep in test/i2c_if_tb.v.
 //
 // Register interface (reg_gen simple combinatorial):
 //   addr  [6:0]  — combinatorial, valid when wr_en or rd_en asserted
@@ -45,9 +54,6 @@ module i2c_slave (
     output reg  [7:0]  wdata,
     input  wire [7:0]  rdata
 );
-
-assign sda_out = 1'b0;
-assign addr    = reg_addr;
 
 localparam ADDR_MAX = 7'h7F;
 
@@ -114,6 +120,13 @@ reg       do_inc;     // deferred address increment flag
 reg       ack_next;   // set after bit 0 driven; next fall = ACK slot
 reg       rd_phase;   // internal: high while in read data phase
 reg [7:0] read_latch; // holds rdata stable while shifting out
+
+// Continuous assignments must follow the declarations they reference.
+// Placing them above would rely on implicit-net tolerance, which older
+// Icarus accepts but newer versions reject with "Unable to bind
+// wire/reg/memory ... Check for declaration after use."
+assign sda_out = 1'b0;
+assign addr    = reg_addr;
 
 // ---------------------------------------------------------------------------
 // Read latch: captures rdata once per byte on rd_en pulse.

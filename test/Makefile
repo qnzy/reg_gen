@@ -21,9 +21,9 @@ CONFIGS = \
 	regs_16a_apb_stride \
 	regs_8s_level
 
-.PHONY: test clean errors indep indep-apb mutate $(CONFIGS)
+.PHONY: test clean errors indep indep-apb serial mutate $(CONFIGS)
 
-test: $(CONFIGS) indep indep-apb errors
+test: $(CONFIGS) indep indep-apb serial errors
 	@echo ""
 	@echo "========================================"
 	@echo " All configurations passed."
@@ -99,7 +99,7 @@ waves-%: %.vcd
 
 clean:
 	# NOTE: indep_tb.v is checked in -- do not use a blanket 'rm -f *.v'
-	rm -f $(CONFIGS:%=%.v) $(CONFIGS:%=%_tb.v) regs_indep.v regs_indep_apb.v
+	rm -f $(CONFIGS:%=%.v) $(CONFIGS:%=%_tb.v) regs_indep.v regs_indep_apb.v regs_if.v
 	rm -f *.vh *.h *.sim *.vcd *.log
 
 # --- 8-bit simple, level-qualified POW1/POR strobes ---
@@ -128,6 +128,20 @@ indep-apb: indep.csv indep_apb_tb.v
 	$(IV) -o regs_indep_apb.sim regs_indep_apb.v indep_apb_tb.v
 	$(VVP) regs_indep_apb.sim | tee regs_indep_apb.log
 	@grep -q "PASS" regs_indep_apb.log
+
+# --- serial interface integration (if/spi_slave.v, if/i2c_slave.v) ----
+# Hand-written master BFMs driving a generated register block: burst
+# read/write with auto-increment, read side-effect accounting, and
+# pad-enable gating.  These are the only tests that exercise if/*.v.
+serial: if_regs.csv spi_if_tb.v i2c_if_tb.v
+	@echo "==== serial interface integration ===="
+	$(GEN) if_regs.csv regs_if --addr-width 7
+	$(IV) -o spi_if.sim ../if/spi_slave.v regs_if.v spi_if_tb.v
+	$(VVP) spi_if.sim | tee spi_if.log
+	@grep -q "PASS" spi_if.log
+	$(IV) -o i2c_if.sim ../if/i2c_slave.v regs_if.v i2c_if_tb.v
+	$(VVP) i2c_if.sim | tee i2c_if.log
+	@grep -q "PASS" i2c_if.log
 
 # --- CSV validation: every case below must be rejected ----------------
 errors:

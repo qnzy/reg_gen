@@ -514,6 +514,11 @@ Two targets exist to cover that gap:
   It covers `PRDATA` gating, validity across both bus phases, that no
   write commits without `PSEL` and `PENABLE` together, and one strobe
   pulse per transfer.
+- `make serial` builds `test/spi_if_tb.v` and `test/i2c_if_tb.v`, master
+  bus-functional models for `if/spi_slave.v` and `if/i2c_slave.v` driving
+  a generated register block. They cover burst read and write with
+  address auto-increment, read side-effect accounting, device-address
+  matching, and pad-enable gating.
 - `make errors` runs `test/run_errors.sh`, which asserts that every
   malformed CSV is rejected with a non-zero exit status *and* that legal
   ones — such as a register named `config` — are still accepted.
@@ -542,6 +547,7 @@ cd test
 make test       # all configurations + independent + validation checks
 make indep      # hand-written semantic checks (simple interface)
 make indep-apb  # hand-written semantic checks (APB)
+make serial     # SPI/I2C interface integration checks
 make errors     # CSV validation checks only
 make mutate     # mutation testing (slow, not part of 'make test')
 make clean      # remove generated files
@@ -586,11 +592,14 @@ do, and where the verification stops.
   that the masks, positions and reset values they contain agree with the
   register block. Firmware consumes these defines, so a mismatch would
   surface late; cross-check them if you rely on them.
-- `if/spi_slave.v` and `if/i2c_slave.v` lint and elaborate cleanly but
-  are not exercised against a generated register block by any test.
 - There are no randomised or constrained-random tests, no formal
   properties, and no APB protocol-compliance assertions. Coverage
   outside the parameter combinations in `test/` is unmeasured.
+- The serial interfaces impose clock-ratio requirements that are
+  verified only by simulation over a phase sweep: `sys_clk >= 6 * sclk`
+  for SPI and `>= 8 * scl` for I2C. Below those ratios SPI silently
+  corrupts read data while writes continue to work; I2C fails outright
+  at the device-address ACK. Leave margin.
 
 The generated RTL is short, flat and readable by design. Reviewing the
 output for a new register map is cheap and is the recommended safety
@@ -609,6 +618,9 @@ test/
     indep.csv           # CSV for the hand-written testbenches
     indep_tb.v          # hand-written testbench, simple interface
     indep_apb_tb.v      # hand-written testbench, APB
+    if_regs.csv         # CSV for the serial interface tests
+    spi_if_tb.v         # SPI master BFM + integration checks
+    i2c_if_tb.v         # I2C master BFM + integration checks
     run_errors.sh       # CSV validation checks
     mutate.py           # mutation testing harness
 if/

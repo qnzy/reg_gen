@@ -1,0 +1,7 @@
+reg_name,field_name,lsb,msb,access,reset,comments
+r0,v,0,7,RW,0x00,scratch
+r1,v,0,7,RW,0x00,scratch
+r2,v,0,7,RW,0x00,scratch
+r3,v,0,7,RW,0x00,scratch
+evt,,,,POR,,pulse on read
+evt,val,0,7,RO,,status input
