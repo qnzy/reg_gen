@@ -107,6 +107,27 @@ Verilog:
 - the field name `rd_pulse`, reserved for the POR port
 - port names colliding with bus or internal signals
 
+Names are **case-sensitive in the Verilog but case-folded in the C
+header and `.vh` include**, which gives that second namespace its own
+collisions:
+
+- registers named `ctrl` and `CTRL` generate distinct, legal Verilog
+  ports but a single `<MOD>_CTRL_ADDR` define with two different values
+- register `ctrl` field `x` and register `ctrl_x` both generate
+  `<MOD>_CTRL_X_RST` — the field's reset and the register's composite
+  reset — with no Verilog port collision at all
+
+A duplicate `localparam` is a Verilog compile error, so the `.vh` case
+is at least loud. A duplicate `#define` is only a warning, and the last
+definition silently wins, so firmware would read the wrong mask or
+address. Both are rejected, whether or not `--c-header` and
+`--vh-include` were requested, so that adding those flags later cannot
+break a CSV that previously worked.
+
+Consistent casing throughout a register map is the simplest way to stay
+clear of all of this; mixed casing is accepted as long as nothing
+collides.
+
 Verilog reserved words *are* allowed as register and field names, because
 they only ever appear as part of a larger identifier: a register named
 `config` produces `config_value_o`, which is a perfectly legal port name.
@@ -452,6 +473,7 @@ The generator validates and reports errors for:
 - Two fields generating the same port name
 - Field named `rd_pulse` (reserved for POR)
 - Module name that is a Verilog-2005 reserved word
+- Names that collide once folded to upper case for the C header or `.vh`
 
 
 ## Test suite
@@ -496,9 +518,9 @@ Two targets exist to cover that gap:
   malformed CSV is rejected with a non-zero exit status *and* that legal
   ones — such as a register named `config` — are still accepted.
 
-Coverage is measured by mutation testing. `make mutate` injects twelve
+Coverage is measured by mutation testing. `make mutate` injects thirteen
 deliberate bugs into a throwaway copy of the generator, one at a time,
-and reports which target catches each. All twelve are caught. It is not
+and reports which target catches each. All thirteen are caught. It is not
 part of `make test` because it rebuilds the whole suite once per mutant.
 Three results are worth knowing:
 
@@ -559,8 +581,8 @@ do, and where the verification stops.
 
 - Everything is verified with Icarus Verilog and elaborated with Yosys.
   No other simulator or synthesis tool has been run against the output.
-- The **C header and Verilog include are not tested.** They are
-  generated from the same parsed model as the RTL, but nothing checks
+- The **values in the C header and Verilog include are not tested.**
+  Name collisions in those files are now rejected, but nothing checks
   that the masks, positions and reset values they contain agree with the
   register block. Firmware consumes these defines, so a mismatch would
   surface late; cross-check them if you rely on them.

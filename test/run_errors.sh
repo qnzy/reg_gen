@@ -53,6 +53,11 @@ expect_reject "POW1 wider than 1 bit"     "$HDR" 'r,a,0,1,POW1,0'
 expect_reject "RO with a reset value"     "$HDR" 'r,a,0,0,RO,1'
 expect_reject "reset too wide for field"  "$HDR" 'r,a,0,1,RW,0xFF'
 expect_reject "unknown access mode"       "$HDR" 'r,a,0,0,RWX,0'
+# The C header and .vh fold names to upper case, so these collide there
+# even though the Verilog ports they generate are distinct and legal.
+expect_reject "reg names differ by case"  "$HDR" 'ctrl,a,0,0,RW,0' 'CTRL,b,1,1,RW,0'
+expect_reject "field names differ by case" "$HDR" 'r,mode,0,0,RW,0' 'r,MODE,1,1,RW,0'
+expect_reject "macro collision via _RST"  "$HDR" 'ctrl,x,0,0,RW,1' 'ctrl_x,y,0,0,RW,0'
 
 echo "  --- must be accepted ---"
 # Verilog reserved words are fine as register/field names: they are only
@@ -61,6 +66,8 @@ echo "  --- must be accepted ---"
 expect_accept "keyword as register name"  "$HDR" 'config,value,0,7,RW,0xAA'
 expect_accept "keyword as field name"     "$HDR" 'r,initial,0,0,RW,0'
 expect_accept "underscores everywhere"    "$HDR" 'a_b_c,d_e_f,0,0,RW,0'
+expect_accept "consistent upper-case names" "$HDR" 'CTRL,MODE,0,3,RW,0' 'STAT,FLAG,0,0,RO,'
+expect_accept "mixed case, no collision"  "$HDR" 'Ctrl,Mode,0,3,RW,0' 'stat,flag,0,0,RO,'
 
 if [ "$fails" -ne 0 ]; then
     echo "FAIL: $fails validation case(s) behaved incorrectly."

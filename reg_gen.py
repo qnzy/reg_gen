@@ -509,18 +509,58 @@ def field_port_names(reg, field):
     return []
 
 
-def validate_port_names(registers, module_name):
-    """Check that no two fields produce the same port name.
+def field_macro_names(reg, field, module_name):
+    """Return the C-header / .vh identifiers generated for one field."""
+    base = f"{module_name}_{reg.name}_{field.name}".upper()
+    return [f"{base}_MSK", f"{base}_POS", f"{base}_RST"]
 
-    Register and field names are flattened into a single namespace
-    (<reg>_<field>_<suffix>), so distinct CSV rows can still collide --
-    e.g. register 'a_b' field 'c' and register 'a' field 'b_c'.  Also
-    rejects collisions with the bus and internal signal names.
+
+def register_macro_names(reg, module_name):
+    """Return the C-header / .vh identifiers generated for one register."""
+    base = f"{module_name}_{reg.name}".upper()
+    return [f"{base}_ADDR", f"{base}_RST"]
+
+
+def validate_names(registers, module_name):
+    """Check that no two fields produce the same generated identifier.
+
+    Two namespaces are checked.
+
+    Verilog port names flatten register and field names into
+    <reg>_<field>_<suffix>, so distinct CSV rows can still collide --
+    e.g. register 'a_b' field 'c' and register 'a' field 'b_c'.
+
+    C-header and .vh identifiers flatten the same way but additionally
+    fold case, so they can collide where the Verilog does not.
+    Registers named 'ctrl' and 'CTRL' produce distinct, legal Verilog
+    ports while emitting duplicate #defines with different values.  A
+    duplicate localparam is a Verilog compile error; a duplicate #define
+    is only a warning and the last definition silently wins, which is
+    the quieter and more dangerous of the two.
+
+    Both namespaces are validated unconditionally, whether or not
+    --c-header / --vh-include were requested, so that adding those flags
+    to an existing invocation cannot turn a working CSV into a broken
+    one.
     """
     check_identifier(module_name, 'module name')
 
     owners = {}
+    macros = {}
+
+    def claim_macro(name, label):
+        if name in macros:
+            raise ValueError(
+                f"C header / .vh identifier collision: '{name}' is generated "
+                f"by both {macros[name]} and {label} -- these identifiers "
+                f"fold register and field names to upper case"
+            )
+        macros[name] = label
+
     for reg in registers:
+        for macro in register_macro_names(reg, module_name):
+            claim_macro(macro, f"register '{reg.name}'")
+
         for field in reg.fields:
             label = f"{reg.name}.{field.name} ({field.access})"
             for port in field_port_names(reg, field):
@@ -536,6 +576,12 @@ def validate_port_names(registers, module_name):
                         f"{owners[port]} and {label}"
                     )
                 owners[port] = label
+
+            # POR is a register-level attribute and emits no field macros
+            if field.access == 'POR':
+                continue
+            for macro in field_macro_names(reg, field, module_name):
+                claim_macro(macro, label)
 
 
 def assign_addresses(registers, base_addr, addr_width, stride):
@@ -2342,7 +2388,7 @@ def main():
 
     try:
         registers = parse_csv(args.csv_file, args.data_width)
-        validate_port_names(registers, args.module_name)
+        validate_names(registers, args.module_name)
         assign_addresses(registers, base_addr, args.addr_width, stride)
         verilog = generate_verilog(
             registers, args.module_name, args.addr_width,
