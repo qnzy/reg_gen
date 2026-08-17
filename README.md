@@ -43,6 +43,7 @@ python reg_gen.py <csv_file> <module_name> [options]
 | `--base-addr ADDR`   | 0x00             | Base address (hex or decimal)               |
 | `--addr-width W`     | 8                | Address bus width in bits (1–32)            |
 | `--addr-stride N`    | data_width / 8   | Address stride in bytes                     |
+| `--pulse-mode MODE`  | `edge`           | POW1/POR strobe qualification: `edge` or `level` |
 | `--output FILE`      | `<module>.v`     | Verilog output file                         |
 | `--c-header [FILE]`  | off / `<mod>.h`  | Generate C header with defines              |
 | `--vh-include [FILE]`| off / `<mod>.vh` | Generate Verilog include with localparams   |
@@ -93,6 +94,24 @@ Rules:
 - POW1 fields: `reset` must be `0`.
 - POR rows: `field_name`, `lsb`, `msb`, and `reset` must all be empty.
 
+### Name rules
+
+Ports are named `<reg>_<field>_<suffix>`, so register and field names
+share one flat namespace. Both must match `[A-Za-z_][A-Za-z0-9_]*`, and
+the generator rejects anything that would produce broken or ambiguous
+Verilog:
+
+- duplicate field names within one register
+- any two fields producing the same port name — for example register
+  `a_b` field `c` and register `a` field `b_c` both yield `a_b_c_o`
+- the field name `rd_pulse`, reserved for the POR port
+- port names colliding with bus or internal signals
+
+Verilog reserved words *are* allowed as register and field names, because
+they only ever appear as part of a larger identifier: a register named
+`config` produces `config_value_o`, which is a perfectly legal port name.
+The module name itself must not be a reserved word.
+
 
 ## Access modes
 
@@ -136,11 +155,19 @@ Interrupt-style status flags.  Hardware sets bits via a dedicated
 `_set_i` input.  Software clears individual bits by writing 1 to them;
 writing 0 has no effect.
 
-If hardware sets and software clears the same bit in the same cycle,
-the clear wins.  (The implementation uses an intermediate wire
-`set_tmp = current | hw_set`, then applies `set_tmp & ~wdata` on a
-write.  This ensures the hardware set event is captured even during a
-simultaneous clear.)
+**Hardware set has precedence over software clear.** If hardware sets a
+bit in the same cycle a write clears it, the bit stays set:
+
+```verilog
+q <= ((wr_en && addr == A) ? (q & ~wdata_slice) : q) | set_i;
+```
+
+The clear mask is applied to the *current* value — the value software
+could actually have observed — and the hardware set is OR'd on
+afterwards. Software can therefore only clear events it has already had
+the chance to see, which is what keeps the read-modify-write in an
+interrupt handler from silently discarding an event that arrived while
+the handler was running.
 
 ```
 Ports:   output reg  [w-1:0] <reg>_<field>_o
@@ -150,10 +177,20 @@ Ports:   output reg  [w-1:0] <reg>_<field>_o
 ### POW1 — Pulse on Write 1
 
 Self-clearing command strobes.  The output pulses high for exactly one
-clock cycle when software writes a 1 to the corresponding bit.  Always
-reads back as 0.  Multiple POW1 fields may coexist in the same register.
+clock cycle per write transaction in which software writes a 1 to the
+corresponding bit.  Always reads back as 0.  Multiple POW1 fields may
+coexist in the same register.
+
+The pulse is qualified by a rising-edge detect on the write strobe, not
+by its level, so holding `wr_en` high across several cycles still
+produces a single pulse.  See [Strobe qualification](#strobe-qualification).
 
 Must be exactly 1 bit wide.  The `reset` column must be `0`.
+
+Note that a POW1 field shares its register with any other fields you put
+there, so the write that fires the strobe also rewrites every RW field in
+that register.  Command strobes are usually best kept in a dedicated
+register.
 
 ```
 Port:    output reg  <reg>_<field>_p_o
@@ -161,8 +198,10 @@ Port:    output reg  <reg>_<field>_p_o
 
 ### POR — Pulse on Read
 
-Whole-register side-effect on read.  The output pulses high for one
-clock cycle when software reads the register.  Does not affect read
+Whole-register side-effect on read.  The output pulses high for exactly
+one clock cycle per read transaction addressing the register, using the
+same rising-edge detect on `rd_en` as POW1 (see
+[Strobe qualification](#strobe-qualification)).  Does not affect read
 data — it is an overlay that coexists with the register's data fields
 (RO, RW, RWE, W1C).
 
@@ -230,6 +269,61 @@ wire apb_write = PSEL & PENABLE &  PWRITE;
 wire apb_read  = PSEL & PENABLE & ~PWRITE;
 ```
 
+`PRDATA` is gated by `PSEL` and reads as zero while the block is
+deselected:
+
+```verilog
+assign PRDATA = PSEL ? rdata_mux : {D{1'b0}};
+```
+
+The APB specification only defines what the *selected* slave drives, so
+what an unselected slave presents is unspecified and no interconnect may
+depend on it.  Forcing zero therefore works with interconnects that OR
+all slave read buses together as well as with mux-style ones that ignore
+the value, at a cost of one gate level on a path that has the whole
+setup-plus-access window to settle.
+
+The gate is on `PSEL` alone rather than `PSEL & PENABLE`, so read data is
+valid throughout both bus phases.  Narrowing it to the access phase
+would still satisfy the specification but leaves no margin for a bridge
+that samples early.
+
+
+## Strobe qualification
+
+POW1 and POR outputs must pulse once per bus transaction.  Qualifying
+them with the raw `wr_en`/`rd_en` level would emit one pulse for every
+cycle the strobe is high, so a master that holds `wr_en` for three cycles
+would fire a command strobe three times.  By default the generator
+therefore inserts a rising-edge detect:
+
+```verilog
+always @(posedge clk or negedge rst_n)
+    if (!rst_n) wr_en_d <= 1'b0;
+    else        wr_en_d <= wr_en;
+
+wire wr_stb = wr_en & ~wr_en_d;
+```
+
+For a single-cycle strobe the timing is **identical** to the
+level-qualified version: on the first edge at which `wr_en` is high,
+`wr_en_d` is still 0, so the pulse appears in exactly the same cycle as
+before.  The cost is two flip-flops (one for `wr_en_d`, one for
+`rd_en_d`, and only when POW1 or POR fields are present).
+
+The assumption this introduces is that the strobe returns low between
+transactions.  That always holds for APB, where `PENABLE` drops between
+transfers, and for any conventional single-cycle strobe.  It does *not*
+hold for a master that keeps `wr_en` asserted across back-to-back
+writes — under `--pulse-mode edge` such a master gets one pulse for the
+whole burst.  If your bus works that way, use `--pulse-mode level`,
+which qualifies on the raw strobe level and emits one pulse per active
+cycle.
+
+| `--pulse-mode` | Qualifier | 1-cycle strobe | 3-cycle strobe | Extra flops |
+| -------------- | --------- | -------------- | -------------- | ----------- |
+| `edge` (default) | `wr_en & ~wr_en_d` | 1 pulse | 1 pulse | 2 |
+| `level`          | `wr_en`            | 1 pulse | 3 pulses | 0 |
 
 ## Addressing
 
@@ -318,12 +412,16 @@ Tests performed:
 - **RO passthrough** — drives RO input ports to all-ones and all-zeros,
   reads register and verifies passthrough.
 - **W1C** — hardware set via `_set_i`, software clear via write-1,
-  and simultaneous set+clear (verifies clear wins).
+  simultaneous set+clear (verifies the hardware set wins and the flag
+  stays asserted), and a follow-up clear once the set input is released.
 - **POW1** — writes 1 to each POW1 bit, verifies pulse is high for
   exactly one cycle, then auto-clears.  Reads back register and
   verifies POW1 bits are 0.
 - **POR** — reads register, verifies pulse is high for one cycle, then
   auto-clears.
+- **Held strobe** — holds `wr_en`/`rd_en` high for three cycles and
+  counts the resulting POW1/POR pulses (simple interface only; a legal
+  APB transfer cannot hold the strobe).
 - **Undefined address** — reads an unallocated address, verifies 0.
 
 The testbench prints `PASS` or `FAIL` with a count of errors.  VCD
@@ -349,12 +447,18 @@ The generator validates and reports errors for:
 - Address overflow for given address width
 - Reset value does not fit in field width
 - Base address not aligned to stride
+- Register or field names that are not usable in a Verilog identifier
+- Duplicate field names within a register
+- Two fields generating the same port name
+- Field named `rd_pulse` (reserved for POR)
+- Module name that is a Verilog-2005 reserved word
 
 
 ## Test suite
 
 The `test/` directory contains a Makefile and CSV files that exercise
-the generator across 8 configurations:
+the generator across 9 configurations, plus two checks that are not
+generated from the same model as the RTL:
 
 | Config                | Data | Interface | Notes                  |
 |-----------------------|------|-----------|------------------------|
@@ -366,16 +470,109 @@ the generator across 8 configurations:
 | `regs_32s_sync`       | 32   | sync      | 12-bit addr            |
 | `regs_16s_simple_base`| 16   | simple    | base=0x20, 12-bit addr |
 | `regs_16a_apb_stride` | 16   | APB       | stride=4               |
+| `regs_8s_level`       | 8    | simple    | `--pulse-mode level`   |
+
+### Independent checks
+
+The generated testbenches derive their expected values from the same
+Python code that emits the RTL. That catches implementation slips — a
+wrong bit slice, a wrong address literal — but it structurally cannot
+catch a mistake in the *specification*, because the checker and the
+design agree by construction — a generated testbench cannot tell you
+that the specification it encodes is the one you meant.
+
+Two targets exist to cover that gap:
+
+- `make indep` builds `test/indep_tb.v`, a hand-written testbench whose
+  expectations come from this README rather than from the generator. It
+  covers W1C set/clear priority (including partial and concurrent
+  cases), POW1/POR pulse timing and width, write-0 and wrong-address
+  non-effects, and the held-strobe cases.
+- `make indep-apb` builds `test/indep_apb_tb.v`, the APB counterpart.
+  It covers `PRDATA` gating, validity across both bus phases, that no
+  write commits without `PSEL` and `PENABLE` together, and one strobe
+  pulse per transfer.
+- `make errors` runs `test/run_errors.sh`, which asserts that every
+  malformed CSV is rejected with a non-zero exit status *and* that legal
+  ones — such as a register named `config` — are still accepted.
+
+Coverage is measured by mutation testing. `make mutate` injects twelve
+deliberate bugs into a throwaway copy of the generator, one at a time,
+and reports which target catches each. All twelve are caught. It is not
+part of `make test` because it rebuilds the whole suite once per mutant.
+Three results are worth knowing:
+
+- An off-by-one in `assign_addresses` is caught **only** by
+  `indep_tb.v`. The generated testbenches compute their expected
+  addresses with the same code the RTL uses, so both move together and
+  the bug is invisible to them.
+- Both `PRDATA` gating mutants — removing the gate, and narrowing it to
+  `PSEL && PENABLE` — are caught **only** by `indep_apb_tb.v`. The
+  generated testbenches never look at `PRDATA` outside the access phase,
+  so they cannot see either one.
+- Changing the async reset to a synchronous one is only detectable by
+  asserting reset *between* clock edges and checking the outputs before
+  the next edge. A plain "reset works" test passes either way, so
+  `indep_tb.v` does it the discriminating way.
 
 ```
 cd test
-make test       # run all configurations
+make test       # all configurations + independent + validation checks
+make indep      # hand-written semantic checks (simple interface)
+make indep-apb  # hand-written semantic checks (APB)
+make errors     # CSV validation checks only
+make mutate     # mutation testing (slow, not part of 'make test')
 make clean      # remove generated files
 make waves-regs_8s_simple_tb   # open waveform in GTKWave
 ```
 
 The Makefile expects `reg_gen.py` to be one directory level up (`../reg_gen.py`).
+Note that `make clean` deliberately removes only generated files;
+`indep_tb.v` is checked in.
 
+
+## Status and limitations
+
+The generator produces correct RTL for the access modes, bus interfaces
+and data widths described above, verified as described under
+[Test suite](#test-suite). What follows is what it deliberately does not
+do, and where the verification stops.
+
+### Not implemented
+
+- **`PSTRB` is ignored.** Every APB write is full-width; there is no
+  byte-enable support on either interface.
+- **The address compare is exact and full-width.** The block cannot sit
+  behind a decoder that passes upper address bits through as a chip
+  select; drive it with the local offset only.
+- **No hierarchy.** One flat address map per CSV: no register arrays, no
+  nested address maps, no parameterised instances of the same block at
+  different base addresses. This is the design point, not an oversight —
+  hierarchy is where register-description tooling gets expensive, and a
+  design that needs it is better served by a SystemRDL or IP-XACT flow.
+- **No parameters on the generated module.** Widths and addresses are
+  resolved at generation time.
+- Access modes are limited to the six documented. There is no
+  write-only, read-clear, sticky, or locked/shadowed field type.
+
+### Verification boundaries
+
+- Everything is verified with Icarus Verilog and elaborated with Yosys.
+  No other simulator or synthesis tool has been run against the output.
+- The **C header and Verilog include are not tested.** They are
+  generated from the same parsed model as the RTL, but nothing checks
+  that the masks, positions and reset values they contain agree with the
+  register block. Firmware consumes these defines, so a mismatch would
+  surface late; cross-check them if you rely on them.
+- `if/spi_slave.v` and `if/i2c_slave.v` lint and elaborate cleanly but
+  are not exercised against a generated register block by any test.
+- There are no randomised or constrained-random tests, no formal
+  properties, and no APB protocol-compliance assertions. Coverage
+  outside the parameter combinations in `test/` is unmeasured.
+
+The generated RTL is short, flat and readable by design. Reviewing the
+output for a new register map is cheap and is the recommended safety
+net.
 
 ## File layout
 
@@ -387,6 +584,11 @@ test/
     test_all.csv        # 8-bit CSV with all access modes
     test_16bit.csv      # 16-bit CSV
     test_32bit.csv      # 32-bit CSV
+    indep.csv           # CSV for the hand-written testbenches
+    indep_tb.v          # hand-written testbench, simple interface
+    indep_apb_tb.v      # hand-written testbench, APB
+    run_errors.sh       # CSV validation checks
+    mutate.py           # mutation testing harness
 if/
     i2c_slave.v         # I2C slave compatible with simple combinatorial registers
     spi_slave.v         # SPI slave compatible with simple combinatorial registers

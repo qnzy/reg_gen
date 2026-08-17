@@ -98,14 +98,18 @@ ACCESS MODES:
         Ports:   output reg  [w-1:0] <reg>_<field>_o
                  input  wire [w-1:0] <reg>_<field>_set_i
         Hardware sets bits via _set_i, software clears by writing 1.
-        Simultaneous set and clear: clear wins (set is not lost;
-        the set_tmp wire captures it before the clear mask).
+        Simultaneous set and clear: HARDWARE SET WINS.  The clear mask
+        is applied to the current value and the hardware set is OR'd on
+        afterwards, so an event arriving in the same cycle as a clearing
+        write is not lost.  Software can only clear flags it has already
+        had the chance to observe.
 
     POW1 (Pulse on Write 1):
         Self-clearing command strobes. Must be exactly 1 bit wide.
         Port:    output reg <reg>_<field>_p_o
-        Pulses high for 1 cycle when written with 1. Reads as 0.
-        Reset must be 0.
+        Pulses high for exactly 1 cycle per write transaction, driven by
+        a rising-edge detect on the write strobe, so holding wr_en high
+        cannot produce repeated pulses. Reads as 0. Reset must be 0.
 
     POR (Pulse on Read):
         Whole-register side effect on read.
@@ -113,8 +117,20 @@ ACCESS MODES:
         field_name, lsb, msb, and reset must all be empty (POR is a
         register-level attribute, not a field).
         Max one per register.
-        Pulses high for 1 cycle on read. Does not affect read data.
+        Pulses high for exactly 1 cycle per read transaction (rising-edge
+        detect on rd_en). Does not affect read data.
         Can coexist with other fields (RO, RW, RWE, W1C).
+
+NAME VALIDATION:
+    Register and field names must be legal Verilog identifiers
+    ([A-Za-z_][A-Za-z0-9_]*) and must not be Verilog-2005 reserved
+    words.  Because ports are named <reg>_<field>_<suffix>, the two
+    namespaces are flattened, so the generator additionally rejects:
+      - duplicate field names within one register
+      - any two fields producing the same port name (e.g. register
+        'a_b' field 'c' vs register 'a' field 'b_c')
+      - port names colliding with bus or internal signals
+      - the field name 'rd_pulse' (reserved for POR)
 
 COMMAND-LINE USAGE:
     python reg_gen.py <csv_file> <module_name> [options]
@@ -145,6 +161,7 @@ COMMAND-LINE USAGE:
 """
 
 import csv
+import re
 import sys
 import argparse
 from collections import OrderedDict
@@ -156,6 +173,65 @@ from collections import OrderedDict
 
 VALID_ACCESS = ('RO', 'RW', 'RWE', 'W1C', 'POW1', 'POR')
 VALID_DATA_WIDTHS = (8, 16, 32)
+
+# Legal Verilog simple identifier (escaped identifiers are not accepted).
+IDENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+
+# Verilog-2005 reserved words (IEEE 1364-2005, Annex B).
+VERILOG_KEYWORDS = frozenset("""
+always and assign automatic begin buf bufif0 bufif1 case casex casez cell
+cmos config deassign default defparam design disable edge else end endcase
+endconfig endfunction endgenerate endmodule endprimitive endspecify endtable
+endtask event for force forever fork function generate genvar highz0 highz1
+if ifnone incdir include initial inout input instance integer join large
+liblist library localparam macromodule medium module nand negedge nmos nor
+noshowcancelled not notif0 notif1 or output parameter pmos posedge primitive
+pull0 pull1 pulldown pullup pulsestyle_ondetect pulsestyle_onevent rcmos real
+realtime reg release repeat rnmos rpmos rtran rtranif0 rtranif1 scalared
+showcancelled signed small specify specparam strong0 strong1 supply0 supply1
+table task time tran tranif0 tranif1 tri tri0 tri1 triand trior trireg
+unsigned use uwire vectored wait wand weak0 weak1 while wire wor xnor xor
+""".split())
+
+# Internal / bus signal names the generator emits.  A user-supplied port name
+# must not collide with any of these.  Both interface variants are listed
+# unconditionally so that one CSV is portable across --apb and --sync.
+RESERVED_SIGNALS = frozenset([
+    # simple interface
+    'clk', 'rst_n', 'addr', 'wr_en', 'rd_en', 'wdata', 'rdata', 'rdata_valid',
+    # APB interface
+    'PCLK', 'PRESETn', 'PSEL', 'PENABLE', 'PWRITE', 'PADDR', 'PWDATA',
+    'PRDATA', 'PREADY', 'PSLVERR', 'apb_write', 'apb_read',
+    # generator internals
+    'rdata_mux', 'wr_en_d', 'rd_en_d', 'wr_stb', 'rd_stb',
+])
+
+# Field name reserved for the POR register-level attribute.
+RESERVED_FIELD_NAMES = frozenset(['rd_pulse'])
+
+
+def check_name_chars(name, what):
+    """Raise ValueError unless `name` can be part of a Verilog identifier.
+
+    Register and field names are only ever emitted as components of a
+    larger identifier (<reg>_<field>_<suffix>), so they are checked for
+    legal characters but NOT against the keyword list -- 'config' is a
+    reserved word, but 'config_value_o' is a perfectly good port name.
+    """
+    if not IDENT_RE.match(name):
+        raise ValueError(
+            f"{what} '{name}' is not usable in a Verilog identifier "
+            f"(must match [A-Za-z_][A-Za-z0-9_]*)"
+        )
+
+
+def check_identifier(name, what):
+    """Raise ValueError unless `name` is a usable standalone identifier."""
+    check_name_chars(name, what)
+    if name in VERILOG_KEYWORDS:
+        raise ValueError(
+            f"{what} '{name}' is a Verilog-2005 reserved word"
+        )
 
 
 class Field:
@@ -240,7 +316,20 @@ class Register:
         self._data_width = data_width
 
     def add_field(self, field):
-        """Add field with overlap and constraint checking."""
+        """Add field with overlap, name and constraint checking."""
+        if field.access == 'POR':
+            if self.has_por:
+                raise ValueError(
+                    f"Register '{self.name}': multiple POR fields not allowed"
+                )
+        else:
+            for existing in self.fields:
+                if existing.name == field.name:
+                    raise ValueError(
+                        f"Register '{self.name}': duplicate field name "
+                        f"'{field.name}'"
+                    )
+
         if field.access != 'POR':
             for bit in range(field.lsb, field.msb + 1):
                 if bit in self._used_bits:
@@ -251,10 +340,6 @@ class Register:
                 self._used_bits.add(bit)
 
         if field.access == 'POR':
-            if self.has_por:
-                raise ValueError(
-                    f"Register '{self.name}': multiple POR fields not allowed"
-                )
             self.has_por = True
 
         self.fields.append(field)
@@ -292,6 +377,10 @@ def parse_csv(csv_file, data_width):
             reg_name = (row.get('reg_name') or '').strip()
 
             if reg_name:
+                try:
+                    check_name_chars(reg_name, 'register name')
+                except ValueError as e:
+                    raise ValueError(f"Row {row_num}: {e}")
                 current_reg_name = reg_name
             elif current_reg_name is None:
                 raise ValueError(
@@ -336,6 +425,15 @@ def parse_csv(csv_file, data_width):
                 if not field_name:
                     raise ValueError(
                         f"Row {row_num}: field_name cannot be empty"
+                    )
+                try:
+                    check_name_chars(field_name, 'field name')
+                except ValueError as e:
+                    raise ValueError(f"Row {row_num}: {e}")
+                if field_name in RESERVED_FIELD_NAMES:
+                    raise ValueError(
+                        f"Row {row_num}: field name '{field_name}' is "
+                        f"reserved by the generator (POR port name)"
                     )
                 try:
                     lsb = int(lsb_str)
@@ -389,6 +487,55 @@ def parse_csv(csv_file, data_width):
         raise ValueError("CSV file contains no register definitions")
 
     return list(registers.values())
+
+
+def field_port_names(reg, field):
+    """Return every port name generated for one field."""
+    if field.access == 'RO':
+        return [f"{reg.name}_{field.name}_i"]
+    if field.access == 'RW':
+        return [f"{reg.name}_{field.name}_o"]
+    if field.access == 'RWE':
+        return [f"{reg.name}_{field.name}_o",
+                f"{reg.name}_{field.name}_i",
+                f"{reg.name}_{field.name}_we_n"]
+    if field.access == 'W1C':
+        return [f"{reg.name}_{field.name}_o",
+                f"{reg.name}_{field.name}_set_i"]
+    if field.access == 'POW1':
+        return [f"{reg.name}_{field.name}_p_o"]
+    if field.access == 'POR':
+        return [f"{reg.name}_rd_pulse_o"]
+    return []
+
+
+def validate_port_names(registers, module_name):
+    """Check that no two fields produce the same port name.
+
+    Register and field names are flattened into a single namespace
+    (<reg>_<field>_<suffix>), so distinct CSV rows can still collide --
+    e.g. register 'a_b' field 'c' and register 'a' field 'b_c'.  Also
+    rejects collisions with the bus and internal signal names.
+    """
+    check_identifier(module_name, 'module name')
+
+    owners = {}
+    for reg in registers:
+        for field in reg.fields:
+            label = f"{reg.name}.{field.name} ({field.access})"
+            for port in field_port_names(reg, field):
+                check_identifier(port, 'generated port name')
+                if port in RESERVED_SIGNALS:
+                    raise ValueError(
+                        f"{label} generates port '{port}', which collides "
+                        f"with a bus or internal signal name"
+                    )
+                if port in owners:
+                    raise ValueError(
+                        f"port name collision: '{port}' is generated by both "
+                        f"{owners[port]} and {label}"
+                    )
+                owners[port] = label
 
 
 def assign_addresses(registers, base_addr, addr_width, stride):
@@ -448,7 +595,7 @@ def _port_name(reg, field):
 # ============================================================================
 
 def generate_verilog(registers, module_name, addr_width, data_width, stride,
-                     apb=False, sync=False):
+                     apb=False, sync=False, pulse_mode='edge'):
     """Generate complete Verilog-2005 module.
 
     Args:
@@ -459,6 +606,11 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
         stride:      address stride in bytes
         apb:         if True, generate APB interface; else simple interface
         sync:        if True, register the read data output (simple only)
+        pulse_mode:  'edge' -> POW1/POR qualified by a rising-edge detect
+                     on the strobe (exactly one pulse per transaction,
+                     assumes the strobe returns low between transactions);
+                     'level' -> qualified by the raw strobe level (one
+                     pulse per cycle the strobe is high)
 
     Returns:
         Complete Verilog source as a string.
@@ -495,6 +647,7 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
     L.append(f"// Module: {module_name}")
     L.append(f"// Interface: {iface}")
     L.append(f"// Data width: {dw} bits, address stride: {stride}")
+    L.append(f"// POW1/POR strobe qualification: {pulse_mode}")
     L.append("// Generated by: reg_gen.py -- DO NOT EDIT")
     L.append("//==============================================================================")
     L.append("//")
@@ -732,24 +885,14 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
     if w1c_fields_exist:
         L.append("    // =====================================================")
         L.append("    // W1C Logic - Write-1-to-Clear with Hardware Set")
+        L.append("    //")
+        L.append("    // Hardware set has precedence over software clear:")
+        L.append("    // the clear mask is applied to the *current* value and")
+        L.append("    // the hardware set is OR'd on afterwards, so a set that")
+        L.append("    // arrives in the same cycle as a clearing write is not")
+        L.append("    // lost.  Software can only clear events it has already")
+        L.append("    // been able to observe.")
         L.append("    // =====================================================")
-
-        # Intermediate wires: capture hw set before sw clear
-        for reg in registers:
-            for field in reg.fields:
-                if field.access == 'W1C':
-                    oname = _port_name(reg, field)
-                    sname = f"{reg.name}_{field.name}_set_i"
-                    tname = f"{reg.name}_{field.name}_set_tmp"
-                    if field.width == 1:
-                        L.append(f"    wire       {tname};")
-                    else:
-                        L.append(
-                            f"    wire [{field.width-1}:0] {tname};"
-                        )
-                    L.append(f"    assign {tname} = {oname} | {sname};")
-        L.append("")
-
         L.append(f"    always @(posedge {CLK} or negedge {RSTN}) begin")
         L.append(f"        if (!{RSTN}) begin")
 
@@ -768,14 +911,14 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
                 if field.access != 'W1C':
                     continue
                 oname = _port_name(reg, field)
-                tname = f"{reg.name}_{field.name}_set_tmp"
+                sname = f"{reg.name}_{field.name}_set_i"
                 addr_lit = _addr_literal(reg.address, addr_width)
                 wslice = f"{WDATA}{_bit_select(field)}"
                 L.append(
                     f"            {oname} <= "
-                    f"({WR_EN} && ({ADDR} == {addr_lit})) ? "
-                    f"({tname} & ~{wslice}) : "
-                    f"{tname};"
+                    f"(({WR_EN} && ({ADDR} == {addr_lit})) ? "
+                    f"({oname} & ~{wslice}) : "
+                    f"{oname}) | {sname};"
                 )
 
         L.append("        end")
@@ -788,6 +931,52 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
     pow1_fields_exist = any(
         f.access == 'POW1' for reg in registers for f in reg.fields
     )
+    por_exists_early = any(reg.has_por for reg in registers)
+
+    # ==================================================================
+    # Strobe edge detection
+    # ==================================================================
+    # POW1/POR outputs must pulse for exactly one clock cycle per bus
+    # transaction.  Qualifying them with the raw wr_en/rd_en level would
+    # emit one pulse per cycle the strobe is held, so a rising-edge
+    # detect is used instead.  For a well-behaved single-cycle strobe
+    # the timing is identical to the level-qualified version: on the
+    # first edge at which wr_en is high, wr_en_d is still 0.
+    if pulse_mode == 'edge' and (pow1_fields_exist or por_exists_early):
+        L.append("    // =====================================================")
+        L.append("    // Strobe Edge Detection (one pulse per transaction)")
+        L.append("    // =====================================================")
+        if pow1_fields_exist:
+            L.append("    reg  wr_en_d;")
+        if por_exists_early:
+            L.append("    reg  rd_en_d;")
+        L.append(f"    always @(posedge {CLK} or negedge {RSTN}) begin")
+        L.append(f"        if (!{RSTN}) begin")
+        if pow1_fields_exist:
+            L.append("            wr_en_d <= 1'b0;")
+        if por_exists_early:
+            L.append("            rd_en_d <= 1'b0;")
+        L.append("        end else begin")
+        if pow1_fields_exist:
+            L.append(f"            wr_en_d <= {WR_EN};")
+        if por_exists_early:
+            L.append(f"            rd_en_d <= {RD_EN};")
+        L.append("        end")
+        L.append("    end")
+        L.append("")
+        if pow1_fields_exist:
+            L.append(f"    wire wr_stb = {WR_EN} & ~wr_en_d;")
+        if por_exists_early:
+            L.append(f"    wire rd_stb = {RD_EN} & ~rd_en_d;")
+        L.append("")
+
+    if pulse_mode == 'edge':
+        WR_QUAL = 'wr_stb'
+        RD_QUAL = 'rd_stb'
+    else:
+        WR_QUAL = WR_EN
+        RD_QUAL = RD_EN
+
     if pow1_fields_exist:
         L.append("    // =====================================================")
         L.append("    // POW1 Pulse Logic - Pulse on Write 1")
@@ -809,7 +998,7 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
                     L.append(f"            {_port_name(reg, field)} <= 1'b0;")
 
         L.append("")
-        L.append(f"            if ({WR_EN}) begin")
+        L.append(f"            if ({WR_QUAL}) begin")
         L.append(f"                case ({ADDR})")
 
         for reg in registers:
@@ -855,7 +1044,7 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
                 L.append(f"            {reg.name}_rd_pulse_o <= 1'b0;")
 
         L.append("")
-        L.append(f"            if ({RD_EN}) begin")
+        L.append(f"            if ({RD_QUAL}) begin")
         L.append(f"                case ({ADDR})")
 
         for reg in registers:
@@ -922,6 +1111,19 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
         L.append(f"                {RDATA} <= rdata_mux;")
         L.append(f"        end")
         L.append(f"    end")
+    elif apb:
+        # PRDATA is gated by PSEL.  The APB specification only defines
+        # what the *selected* slave drives, so an interconnect must not
+        # depend on a deselected slave's read data.  Forcing zero when
+        # deselected keeps the block compatible with interconnects that
+        # OR all slave read buses together, as well as with mux-style
+        # ones that ignore the value.  Gating on PSEL alone (rather than
+        # PSEL & PENABLE) keeps the data valid across both the setup and
+        # access phases.
+        L.append("    // Read data, gated by PSEL (see README: APB interface)")
+        L.append(
+            f"    assign {RDATA} = PSEL ? rdata_mux : {{{dw}{{1'b0}}}};"
+        )
     else:
         L.append(f"    assign {RDATA} = rdata_mux;")
     L.append("")
@@ -940,7 +1142,7 @@ def generate_verilog(registers, module_name, addr_width, data_width, stride,
 # ============================================================================
 
 def generate_testbench(registers, module_name, addr_width, data_width, stride,
-                       apb=False, sync=False):
+                       apb=False, sync=False, pulse_mode='edge'):
     """Generate a self-checking Verilog-2005 testbench.
 
     Tests performed:
@@ -1197,7 +1399,7 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
     L.append(f"    task check_val;")
     L.append(f"        input [{dw_msb}:0] got;")
     L.append(f"        input [{dw_msb}:0] exp;")
-    L.append(f"        input [255:0] msg;")
+    L.append(f"        input [8*64-1:0] msg;")
     L.append(f"        begin")
     L.append(f"            if (got !== exp) begin")
     L.append(f'                $display("FAIL: %0s: got 0x%0h, exp 0x%0h", msg, got, exp);')
@@ -1211,7 +1413,7 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
     L.append(f"    task check_bit;")
     L.append(f"        input got;")
     L.append(f"        input exp;")
-    L.append(f"        input [255:0] msg;")
+    L.append(f"        input [8*64-1:0] msg;")
     L.append(f"        begin")
     L.append(f"            if (got !== exp) begin")
     L.append(f'                $display("FAIL: %0s: got %0b, exp %0b", msg, got, exp);')
@@ -1226,11 +1428,42 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
     # ==================================================================
     L.append(f"    reg [{dw_msb}:0] rd_data;")
     L.append("")
+
+    # Pulse-width monitors: count the cycles each strobe output is high
+    # so a held wr_en/rd_en can be shown to produce exactly one pulse.
+    pw_pow1 = None
+    pw_por = None
+    if not apb:
+        for reg in registers:
+            for f in reg.fields:
+                if f.access == 'POW1' and pw_pow1 is None:
+                    pw_pow1 = (reg, f)
+        for reg in registers:
+            if reg.has_por and pw_por is None:
+                pw_por = reg
+
+    if pw_pow1 is not None:
+        L.append("    integer pow1_pulse_cnt;")
+        L.append(f"    always @(posedge {CLK})")
+        L.append(f"        if ({_port_name(pw_pow1[0], pw_pow1[1])}) "
+                 f"pow1_pulse_cnt = pow1_pulse_cnt + 1;")
+        L.append("")
+    if pw_por is not None:
+        L.append("    integer por_pulse_cnt;")
+        L.append(f"    always @(posedge {CLK})")
+        L.append(f"        if ({pw_por.name}_rd_pulse_o) "
+                 f"por_pulse_cnt = por_pulse_cnt + 1;")
+        L.append("")
+
     L.append("    initial begin")
     L.append(f'        $dumpfile("{tb_name}.vcd");')
     L.append(f'        $dumpvars(0, {tb_name});')
     L.append("")
     L.append("        errors = 0;")
+    if pw_pow1 is not None:
+        L.append("        pow1_pulse_cnt = 0;")
+    if pw_por is not None:
+        L.append("        por_pulse_cnt = 0;")
     L.append("")
 
     # Initialize signals
@@ -1581,6 +1814,7 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
                 f_max = (1 << f.width) - 1
                 L.append(f"        {sname} = {f.width}'h{f_max:X};")
             L.append(f"        @(posedge {CLK});")
+            L.append(f"        #1;  // settle before changing DUT inputs")
             # Deassert set inputs
             for f in w1c_fields:
                 sname = f"{reg.name}_{f.name}_set_i"
@@ -1619,14 +1853,16 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
                 f'"{reg.name} W1C after sw clear");'
             )
 
-            # Step 3: Simultaneous set + clear (clear wins)
+            # Step 3: Simultaneous set + clear -- hardware set wins.
+            # The clear mask is applied to the value software could have
+            # observed; the concurrent set is OR'd on top, so the event
+            # survives and the flag stays asserted.
             L.append(f"        // {reg.name}: simultaneous hw set + sw clear")
+            L.append(f"        //   hardware set has precedence -> flag stays set")
             for f in w1c_fields:
                 sname = f"{reg.name}_{f.name}_set_i"
                 f_max = (1 << f.width) - 1
                 L.append(f"        {sname} = {f.width}'h{f_max:X};")
-            # The W1C set_tmp wire will capture the set, then the clear
-            # mask will cancel it. After the write cycle, deassert set.
             L.append(
                 f"        {wr_call}({addr_lit}, {dw}'h{clr_val:0{dw_hex}X});"
             )
@@ -1639,8 +1875,21 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
                 f"        {rd_call}({addr_lit}, rd_data);"
             )
             L.append(
+                f'        check_val(rd_data, {dw}\'h{exp_set:0{dw_hex}X}, '
+                f'"{reg.name} W1C set wins over concurrent clear");'
+            )
+
+            # Step 4: with the set input idle, the same clear now works.
+            L.append(f"        // {reg.name}: clear again with set input idle")
+            L.append(
+                f"        {wr_call}({addr_lit}, {dw}'h{clr_val:0{dw_hex}X});"
+            )
+            L.append(
+                f"        {rd_call}({addr_lit}, rd_data);"
+            )
+            L.append(
                 f'        check_val(rd_data, {dw}\'h{0:0{dw_hex}X}, '
-                f'"{reg.name} W1C simultaneous set+clear");'
+                f'"{reg.name} W1C clear after set released");'
             )
 
         L.append("")
@@ -1774,6 +2023,52 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
         L.append("")
 
     # ------------------------------------------------------------------
+    # Test: strobe held for several cycles -> exactly one pulse
+    # ------------------------------------------------------------------
+    exp_pulses = 1 if pulse_mode == 'edge' else 3
+    if pw_pow1 is not None or pw_por is not None:
+        L.append("        // =========================================================")
+        L.append(f'        $display("--- Test: 3-cycle strobe -> {exp_pulses} pulse(s) ---");')
+        L.append("        // =========================================================")
+
+        if pw_pow1 is not None:
+            reg, f = pw_pow1
+            addr_lit = _addr_literal(reg.address, addr_width)
+            wr_val = 1 << f.lsb
+            L.append(f"        // hold wr_en high for 3 cycles over {reg.name}")
+            L.append("        pow1_pulse_cnt = 0;")
+            L.append(f"        @(posedge {CLK});")
+            L.append(f"        {ADDR}  <= {addr_lit};")
+            L.append(f"        {WDATA} <= {dw}'h{wr_val:0{dw_hex}X};")
+            L.append(f"        wr_en   <= 1'b1;")
+            L.append(f"        repeat (3) @(posedge {CLK});")
+            L.append(f"        wr_en   <= 1'b0;")
+            L.append(f"        repeat (2) @(posedge {CLK});")
+            L.append(f"        #1;")
+            L.append(
+                f'        check_val(pow1_pulse_cnt, {dw}\'d{exp_pulses}, '
+                f'"{reg.name}.{f.name} pulses for 3-cycle wr_en");'
+            )
+
+        if pw_por is not None:
+            reg = pw_por
+            addr_lit = _addr_literal(reg.address, addr_width)
+            L.append(f"        // hold rd_en high for 3 cycles over {reg.name}")
+            L.append("        por_pulse_cnt = 0;")
+            L.append(f"        @(posedge {CLK});")
+            L.append(f"        {ADDR}  <= {addr_lit};")
+            L.append(f"        rd_en   <= 1'b1;")
+            L.append(f"        repeat (3) @(posedge {CLK});")
+            L.append(f"        rd_en   <= 1'b0;")
+            L.append(f"        repeat (2) @(posedge {CLK});")
+            L.append(f"        #1;")
+            L.append(
+                f'        check_val(por_pulse_cnt, {dw}\'d{exp_pulses}, '
+                f'"{reg.name} pulses for 3-cycle rd_en");'
+            )
+        L.append("")
+
+    # ------------------------------------------------------------------
     # Test: Undefined address reads as 0
     # ------------------------------------------------------------------
     L.append("        // =========================================================")
@@ -1844,7 +2139,7 @@ def generate_c_header(registers, module_name, data_width):
     guard = f"{module_name.upper()}_REGS_H"
     L = []
 
-    L.append(f"/* Generated by reg_gen.py -- DO NOT EDIT */")
+    L.append("/* Generated by reg_gen.py -- DO NOT EDIT */")
     L.append(f"#ifndef {guard}")
     L.append(f"#define {guard}")
     L.append("")
@@ -1986,6 +2281,11 @@ def main():
                         help='Address bus width in bits (default: 8)')
     parser.add_argument('--addr-stride', type=int, default=None,
                         help='Address stride in bytes (default: data_width/8)')
+    parser.add_argument('--pulse-mode', choices=('edge', 'level'),
+                        default='edge',
+                        help='POW1/POR strobe qualification: edge (default, '
+                             'exactly one pulse per transaction) or level '
+                             '(one pulse per cycle the strobe is high)')
     parser.add_argument('--output', type=str, default=None,
                         help='Output file (default: <module_name>.v)')
     parser.add_argument('--c-header', type=str, nargs='?', const='',
@@ -2042,10 +2342,12 @@ def main():
 
     try:
         registers = parse_csv(args.csv_file, args.data_width)
+        validate_port_names(registers, args.module_name)
         assign_addresses(registers, base_addr, args.addr_width, stride)
         verilog = generate_verilog(
             registers, args.module_name, args.addr_width,
-            args.data_width, stride, apb=args.apb, sync=args.sync
+            args.data_width, stride, apb=args.apb, sync=args.sync,
+            pulse_mode=args.pulse_mode
         )
 
         with open(output_file, 'w') as f:
@@ -2080,7 +2382,8 @@ def main():
             tb_file = args.testbench or f"{args.module_name}_tb.v"
             tb_content = generate_testbench(
                 registers, args.module_name, args.addr_width,
-                args.data_width, stride, apb=args.apb, sync=args.sync
+                args.data_width, stride, apb=args.apb, sync=args.sync,
+                pulse_mode=args.pulse_mode
             )
             with open(tb_file, 'w') as f:
                 f.write(tb_content)

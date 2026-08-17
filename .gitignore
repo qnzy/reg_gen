@@ -4,3 +4,4 @@ test/*.v
 test/*.vh
 test/*.h
 test/*.vcd
+!test/indep*.v

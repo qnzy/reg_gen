@@ -1,0 +1,6 @@
+reg_name,field_name,lsb,msb,access,reset,comments
+irq,flags,0,3,W1C,0,interrupt flags
+cmd,go,0,0,POW1,0,start strobe
+st,val,0,7,RO,,status input
+st,,,,POR,,read pulse
+cfg,val,0,7,RW,0xA5,config byte with non-zero reset
