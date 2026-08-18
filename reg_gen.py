@@ -122,15 +122,33 @@ ACCESS MODES:
         Can coexist with other fields (RO, RW, RWE, W1C).
 
 NAME VALIDATION:
-    Register and field names must be legal Verilog identifiers
-    ([A-Za-z_][A-Za-z0-9_]*) and must not be Verilog-2005 reserved
-    words.  Because ports are named <reg>_<field>_<suffix>, the two
-    namespaces are flattened, so the generator additionally rejects:
+    Register and field names must match [A-Za-z_][A-Za-z0-9_]*.
+    Verilog-2005 reserved words ARE allowed: a name only ever appears as
+    part of a larger identifier, so a register named 'config' yields the
+    perfectly legal port 'config_value_o'.  Only the module name, which
+    is emitted standalone, is checked against the keyword list.
+
+    Ports are named <reg>_<field>_<suffix> and C-header / .vh macros are
+    named <MODULE>_<REG>_<FIELD>_<SUFFIX>, so both namespaces are flat.
+    The generator rejects:
       - duplicate field names within one register
       - any two fields producing the same port name (e.g. register
         'a_b' field 'c' vs register 'a' field 'b_c')
       - port names colliding with bus or internal signals
       - the field name 'rd_pulse' (reserved for POR)
+      - names that collide once folded to upper case for the C header
+        or .vh, which is case-insensitive where the Verilog is not
+        (e.g. registers 'ctrl' and 'CTRL')
+
+SOFTWARE ACCESS:
+    A read-modify-write is only safe for RO, RW and RWE.  Writing 1 to a
+    W1C bit clears it, so an RMW that touches any other field in the
+    register writes back every flag it just read and clears them all --
+    including any that arrived between the read and the write.  Write
+    W1C fields directly with a mask of only the bits to clear.  A read
+    of a POR register is a side effect, so an RMW there fires the read
+    pulse as well.  POW1 is safe under RMW only because it reads as 0.
+    See README.md, "Software access patterns".
 
 COMMAND-LINE USAGE:
     python reg_gen.py <csv_file> <module_name> [options]
@@ -2352,6 +2370,35 @@ def generate_c_header(registers, module_name, data_width):
     L.append("")
 
     prefix = module_name.upper()
+
+    # Read-modify-write caveat, emitted only when it applies.  The
+    # person writing an RMW is reading this file, not the README.
+    w1c_regs = sorted({reg.name for reg in registers
+                       for f in reg.fields if f.access == 'W1C'})
+    por_regs = sorted({reg.name for reg in registers if reg.has_por})
+    if w1c_regs or por_regs:
+        L.append("/*")
+        L.append(" * Read-modify-write caution")
+        L.append(" *")
+        if w1c_regs:
+            L.append(" * Writing 1 to a W1C bit clears it, so a")
+            L.append(" * read-modify-write of any other field in these")
+            L.append(" * registers writes back every flag it just read and")
+            L.append(" * clears them all, losing any that arrived in")
+            L.append(" * between.  Write W1C fields with a mask of only")
+            L.append(" * the bits to clear, without reading first:")
+            for name in w1c_regs:
+                L.append(f" *     {name}")
+        if w1c_regs and por_regs:
+            L.append(" *")
+        if por_regs:
+            L.append(" * Reading these registers has a side effect, so the")
+            L.append(" * read half of a read-modify-write fires the read")
+            L.append(" * pulse:")
+            for name in por_regs:
+                L.append(f" *     {name}")
+        L.append(" */")
+        L.append("")
 
     # Register addresses
     L.append("/* Register addresses */")

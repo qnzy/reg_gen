@@ -262,6 +262,47 @@ Port:    output reg  <reg>_rd_pulse_o
 ```
 
 
+### Software access patterns
+
+Not every field can be written with a read-modify-write. Firmware and
+bench scripts commonly reach for
+
+```c
+v = read(ADDR); v = (v & ~MSK) | (val << POS); write(ADDR, v);
+```
+
+which is correct for RO, RW and RWE, and wrong for the rest:
+
+| Mode | Read-modify-write | Correct access |
+| ---- | ----------------- | -------------- |
+| RO   | n/a               | read only |
+| RW   | safe              | RMW |
+| RWE  | safe              | RMW |
+| W1C  | **destructive**   | masked write, no read |
+| POW1 | safe by accident  | masked write, no read |
+| POR  | **side effect**   | avoid RMW on the register |
+
+**W1C is the dangerous one.** Writing 1 to a W1C bit clears it, so a
+read-modify-write that touches any other field in the register writes
+back every flag it just read and clears all of them. An interrupt that
+arrived between the read and the write is lost as well. The hardware
+precedence rule protects against a *concurrent* hardware set, but it
+cannot protect against software writing back a value it read a moment
+earlier. Write W1C fields directly with a mask containing only the bits
+to clear, and never read first.
+
+**POR** makes the read half of an RMW a side effect: an attempted write
+to any field in that register also fires the read pulse. Prefer keeping
+POR registers free of writable fields.
+
+**POW1** happens to be safe under RMW because the bits always read as 0,
+but a direct masked write is clearer and does not depend on that.
+
+The generated C header and `.vh` provide masks and positions but no
+access logic, so these rules are the caller's responsibility. When a
+design contains W1C or POR registers, the C header repeats this caution
+at the top and names the affected registers.
+
 ## Bus interfaces
 
 ### Simple (default)
