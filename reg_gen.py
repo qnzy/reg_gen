@@ -149,6 +149,7 @@ COMMAND-LINE USAGE:
         --output FILE       Output file (default: <module_name>.v)
         --c-header [FILE]   Generate C header (default name: <module_name>.h)
         --vh-include [FILE] Generate Verilog include (default: <module_name>.vh)
+        --html [FILE]       Generate HTML register map (default: <module_name>.html)
         --testbench [FILE]  Generate self-checking testbench (default: <module_name>_tb.v)
 
     Examples:
@@ -161,6 +162,7 @@ COMMAND-LINE USAGE:
 """
 
 import csv
+import html
 import re
 import sys
 import argparse
@@ -237,10 +239,12 @@ def check_identifier(name, what):
 class Field:
     """A single bit-field within a register."""
 
-    def __init__(self, name, lsb, msb, access, reset, data_width):
+    def __init__(self, name, lsb, msb, access, reset, data_width,
+                 comment=''):
         self.name = name
         self.access = access.upper()
         self._data_width = data_width
+        self.comment = comment
 
         # POR: bit range is always full register width
         if self.access == 'POR':
@@ -374,6 +378,16 @@ def parse_csv(csv_file, data_width):
             raise ValueError(f"Missing required CSV columns: {missing}")
 
         for row_num, row in enumerate(reader, start=2):
+            # DictReader collects fields beyond the header under None.
+            # The usual cause is an unquoted comma in the comment column,
+            # which would otherwise silently truncate the text.
+            if row.get(None):
+                raise ValueError(
+                    f"Row {row_num}: more fields than the header declares. "
+                    f"A comment containing a comma must be quoted, e.g. "
+                    f'"3-bit mode, hardware-writable"'
+                )
+
             reg_name = (row.get('reg_name') or '').strip()
 
             if reg_name:
@@ -394,6 +408,8 @@ def parse_csv(csv_file, data_width):
             field_name = (row.get('field_name') or '').strip()
             access = (row.get('access') or '').strip()
             reset_str = (row.get('reset') or '').strip()
+
+            comment = (row.get('comments') or '').strip()
 
             lsb_str = (row.get('lsb') or '').strip()
             msb_str = (row.get('msb') or '').strip()
@@ -477,7 +493,8 @@ def parse_csv(csv_file, data_width):
                         )
 
             try:
-                field = Field(field_name, lsb, msb, access, reset_str, data_width)
+                field = Field(field_name, lsb, msb, access, reset_str,
+                              data_width, comment)
             except ValueError as e:
                 raise ValueError(f"Row {row_num}: {e}")
 
@@ -2171,6 +2188,150 @@ def generate_testbench(registers, module_name, addr_width, data_width, stride,
 # C header generation
 # ============================================================================
 
+# ======================================================================
+# HTML documentation
+# ======================================================================
+
+# Tags permitted inside the comments column.  Everything else is
+# escaped, so a comment containing "count < 256 & mode == RUN" renders
+# as text rather than as malformed markup.  None of these take
+# attributes, which keeps the whitelist safe without an HTML parser.
+HTML_ALLOWED_TAGS = ('br', 'b', 'i', 'code', 'ul', 'ol', 'li', 'sub', 'sup')
+
+_HTML_TAG_RE = re.compile(
+    r'&lt;(/?(?:' + '|'.join(HTML_ALLOWED_TAGS) + r')\s*/?)&gt;',
+    re.IGNORECASE
+)
+
+# Tags that must be balanced; br is void so it is excluded.
+_HTML_PAIRED_TAGS = tuple(t for t in HTML_ALLOWED_TAGS if t != 'br')
+
+
+def check_comment_markup(comment, where):
+    """Reject unbalanced whitelist tags in a comment.
+
+    An unclosed <b> silently reflows the rest of the table in a browser,
+    so it is better caught here than discovered in the rendered output.
+    """
+    stack = []
+    for m in re.finditer(r'<\s*(/?)\s*([A-Za-z]+)\s*/?\s*>', comment):
+        closing, tag = m.group(1), m.group(2).lower()
+        if tag not in _HTML_PAIRED_TAGS:
+            continue
+        if closing:
+            if not stack or stack[-1] != tag:
+                raise ValueError(
+                    f"{where}: comment has a stray closing </{tag}>"
+                )
+            stack.pop()
+        else:
+            stack.append(tag)
+    if stack:
+        raise ValueError(
+            f"{where}: comment has an unclosed <{stack[-1]}> tag"
+        )
+
+
+def html_cell(text):
+    """Escape a comment, then restore the whitelisted tags."""
+    return _HTML_TAG_RE.sub(r'<\1>', html.escape(text, quote=False))
+
+
+def generate_html(registers, module_name, addr_width, data_width, stride,
+                  base_addr, apb=False, sync=False, pulse_mode='edge'):
+    """Emit a single self-contained HTML register map table.
+
+    One table, one row per field, with the address and register name
+    merged across a register's fields via rowspan.  Opens directly in a
+    browser and imports into Word, Excel and LibreOffice; pandoc converts
+    it to docx with the comment-column markup intact.
+    """
+    for reg in registers:
+        for field in reg.fields:
+            check_comment_markup(
+                field.comment, f"Register '{reg.name}', field '{field.name}'"
+            )
+
+    iface = 'APB' if apb else ('Simple (registered read)' if sync
+                               else 'Simple (combinational read)')
+    dw_hex = (data_width + 3) // 4
+
+    L = []
+    L.append('<!DOCTYPE html>')
+    L.append('<html lang="en">')
+    L.append('<head>')
+    L.append('<meta charset="utf-8">')
+    L.append(f'<title>{html.escape(module_name)} register map</title>')
+    L.append('<style>')
+    L.append('body { font-family: sans-serif; margin: 2em; }')
+    L.append('table { border-collapse: collapse; }')
+    L.append('th, td { border: 1px solid #888; padding: 4px 8px;'
+             ' vertical-align: top; text-align: left; }')
+    L.append('th { background: #eee; }')
+    L.append('td.addr, td.reg { font-family: monospace;'
+             ' white-space: nowrap; }')
+    L.append('td.bits, td.rst { font-family: monospace;'
+             ' white-space: nowrap; }')
+    L.append('dl.cfg dt { font-weight: bold; float: left;'
+             ' width: 12em; clear: left; }')
+    L.append('</style>')
+    L.append('</head>')
+    L.append('<body>')
+    L.append(f'<h1>{html.escape(module_name)} register map</h1>')
+
+    # Configuration block: the address map depends on these, and they
+    # live only on the command line otherwise.
+    L.append('<dl class="cfg">')
+    L.append(f'<dt>Bus interface</dt><dd>{iface}</dd>')
+    L.append(f'<dt>Data width</dt><dd>{data_width} bits</dd>')
+    L.append(f'<dt>Address width</dt><dd>{addr_width} bits</dd>')
+    L.append(f'<dt>Base address</dt><dd>0x{base_addr:X}</dd>')
+    L.append(f'<dt>Address stride</dt><dd>{stride}</dd>')
+    L.append(f'<dt>POW1/POR strobes</dt><dd>{pulse_mode}-qualified</dd>')
+    L.append('</dl>')
+
+    L.append('<table>')
+    L.append('<tr><th>Address</th><th>Register</th><th>Field</th>'
+             '<th>Bits</th><th>Access</th><th>Reset</th>'
+             '<th>Description</th></tr>')
+
+    for reg in registers:
+        fields = sorted(reg.fields, key=lambda f: f.lsb, reverse=True)
+        span = len(fields)
+        for i, field in enumerate(fields):
+            L.append('<tr>')
+            if i == 0:
+                L.append(f'<td class="addr" rowspan="{span}">'
+                         f'0x{reg.address:0{(addr_width + 3) // 4}X}</td>')
+                L.append(f'<td class="reg" rowspan="{span}">'
+                         f'{html.escape(reg.name)}</td>')
+
+            if field.access == 'POR':
+                name = '&mdash;'
+                bits = 'whole reg'
+                rst = '&mdash;'
+            else:
+                name = html.escape(field.name)
+                bits = (f'{field.msb}:{field.lsb}' if field.width > 1
+                        else f'{field.lsb}')
+                rst = ('&mdash;' if field.access == 'RO'
+                       else f'0x{field.reset:0{max(1, (field.width + 3) // 4)}X}')
+
+            L.append(f'<td>{name}</td>')
+            L.append(f'<td class="bits">{bits}</td>')
+            L.append(f'<td>{field.access}</td>')
+            L.append(f'<td class="rst">{rst}</td>')
+            L.append(f'<td>{html_cell(field.comment)}</td>')
+            L.append('</tr>')
+
+    L.append('</table>')
+    L.append(f'<p><small>Generated by reg_gen.py from the register CSV. '
+             f'Do not edit.</small></p>')
+    L.append('</body>')
+    L.append('</html>')
+    return '\n'.join(L) + '\n'
+
+
 def generate_c_header(registers, module_name, data_width):
     """Generate C header with register addresses, field masks, and positions.
 
@@ -2340,6 +2501,9 @@ def main():
     parser.add_argument('--vh-include', type=str, nargs='?', const='',
                         default=None,
                         help='Generate Verilog include (default: <module_name>.vh)')
+    parser.add_argument('--html', type=str, nargs='?', const='',
+                        default=None,
+                        help='Generate HTML register map (default: <module_name>.html)')
     parser.add_argument('--testbench', type=str, nargs='?', const='',
                         default=None,
                         help='Generate self-checking testbench (default: <module_name>_tb.v)')
@@ -2422,6 +2586,18 @@ def main():
             with open(vh_file, 'w') as f:
                 f.write(vh_content)
             print(f"Generated {vh_file}")
+
+        # HTML register map
+        if args.html is not None:
+            html_file = args.html or f"{args.module_name}.html"
+            html_content = generate_html(
+                registers, args.module_name, args.addr_width,
+                args.data_width, stride, base_addr,
+                apb=args.apb, sync=args.sync, pulse_mode=args.pulse_mode
+            )
+            with open(html_file, 'w') as f:
+                f.write(html_content)
+            print(f"Generated {html_file}")
 
         # Testbench
         if args.testbench is not None:

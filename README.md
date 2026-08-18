@@ -10,7 +10,7 @@ This script is public domain / CC0.
 
 ```
 # 8-bit simple bus, all outputs
-python reg_gen.py regs.csv my_regs --testbench --c-header --vh-include
+python reg_gen.py regs.csv my_regs --testbench --c-header --vh-include --html
 
 # 32-bit APB slave
 python reg_gen.py regs.csv my_apb_regs --apb --data-width 32 --addr-width 12
@@ -47,10 +47,11 @@ python reg_gen.py <csv_file> <module_name> [options]
 | `--output FILE`      | `<module>.v`     | Verilog output file                         |
 | `--c-header [FILE]`  | off / `<mod>.h`  | Generate C header with defines              |
 | `--vh-include [FILE]`| off / `<mod>.vh` | Generate Verilog include with localparams   |
+| `--html [FILE]`      | off / `<mod>.html` | Generate HTML register map                |
 | `--testbench [FILE]` | off / `<mod>_tb.v` | Generate self-checking testbench          |
 
-The `--c-header`, `--vh-include`, and `--testbench` flags accept an optional
-filename argument.  If omitted, the default name is derived from the module
+The `--c-header`, `--vh-include`, `--html`, and `--testbench` flags accept an
+optional filename argument.  If omitted, the default name is derived from the module
 name.  If the flag itself is omitted, the file is not generated.
 
 
@@ -93,6 +94,32 @@ Rules:
 - RO fields: `reset` must be empty (no storage in register block).
 - POW1 fields: `reset` must be `0`.
 - POR rows: `field_name`, `lsb`, `msb`, and `reset` must all be empty.
+
+### The comments column
+
+The `comments` column carries the register-map documentation and is
+emitted by `--html`. It is ignored by every other output.
+
+**Always quote it.** A comment containing a comma, a double quote or a
+newline must be quoted per normal CSV rules, and quoting one that does
+not need it costs nothing — `"simple"` parses identically to `simple`.
+Quoting unconditionally removes the judgement call, and an unquoted
+comma is rejected rather than silently truncating the text:
+
+```
+adc_ctrl,mode,1,3,RW,0,"Operating mode.<br>0 = idle<br>1 = run"
+adc_ctrl,en,0,0,RW,0,"Enable. Assert only when count < 256 & mode == RUN."
+```
+
+A small set of HTML tags may be used inside a comment and passes through
+to the generated table: `br`, `b`, `i`, `code`, `ul`, `ol`, `li`, `sub`,
+`sup`. Everything else is escaped, so `count < 256 & mode == RUN`
+renders as written rather than as broken markup. Tags that must be
+paired are checked for balance; an unclosed `<b>` is an error, since it
+would otherwise reflow the rest of the table.
+
+Quoting and markup do not interact — the CSV quotes are consumed by the
+parser and never reach the HTML.
 
 ### Name rules
 
@@ -346,6 +373,28 @@ cycle.
 | `edge` (default) | `wr_en & ~wr_en_d` | 1 pulse | 1 pulse | 2 |
 | `level`          | `wr_en`            | 1 pulse | 3 pulses | 0 |
 
+## HTML register map
+
+`--html` writes one self-contained file: a configuration block followed
+by a single table, one row per field, with the address and register name
+merged across each register's fields using `rowspan`.
+
+The configuration block records the bus interface, data width, address
+width, base address, stride and strobe mode. These determine the address
+map but otherwise exist only on the command line, so without them the
+document cannot be regenerated or checked — the CSV alone does not
+describe where the registers are.
+
+The file opens in a browser and imports directly into Word, Excel and
+LibreOffice. `pandoc -f html -t docx map.html -o map.docx` converts it
+with the comment-column markup intact, including line breaks and lists
+inside cells.
+
+Only the `comments` column supports markup; every other cell is
+generated. There is no Markdown output: GitHub-flavoured pipe tables
+cannot hold multi-line cells, and an HTML table embedded in Markdown is
+silently dropped by pandoc's docx writer.
+
 ## Addressing
 
 Registers are assigned sequential byte-addresses starting at `--base-addr`
@@ -416,6 +465,13 @@ localparam MY_REGS_CONTROL_ENABLE_RST  = 1'b0;
 localparam MY_REGS_CONTROL_RST         = 8'h0B;
 ```
 
+### HTML register map (`--html`)
+
+A single self-contained table covering every register and field, with
+the generation settings recorded alongside it. See
+[HTML register map](#html-register-map) for the layout and for how the
+`comments` column is handled.
+
 ### Self-checking testbench (`--testbench`)
 
 A Verilog-2005 testbench that exercises every register and field.
@@ -474,6 +530,8 @@ The generator validates and reports errors for:
 - Field named `rd_pulse` (reserved for POR)
 - Module name that is a Verilog-2005 reserved word
 - Names that collide once folded to upper case for the C header or `.vh`
+- Rows with more fields than the header declares (unquoted comma in a comment)
+- Unbalanced markup tags in the comments column
 
 
 ## Test suite
@@ -523,9 +581,9 @@ Two targets exist to cover that gap:
   malformed CSV is rejected with a non-zero exit status *and* that legal
   ones — such as a register named `config` — are still accepted.
 
-Coverage is measured by mutation testing. `make mutate` injects thirteen
+Coverage is measured by mutation testing. `make mutate` injects fifteen
 deliberate bugs into a throwaway copy of the generator, one at a time,
-and reports which target catches each. All thirteen are caught. It is not
+and reports which target catches each. All fifteen are caught. It is not
 part of `make test` because it rebuilds the whole suite once per mutant.
 Three results are worth knowing:
 
@@ -587,6 +645,10 @@ do, and where the verification stops.
 
 - Everything is verified with Icarus Verilog and elaborated with Yosys.
   No other simulator or synthesis tool has been run against the output.
+- The HTML output is checked for escaping, `rowspan` and address
+  content, but not rendered or diffed against a reference. Its
+  appearance in a browser or after conversion is unverified by the
+  suite.
 - The **values in the C header and Verilog include are not tested.**
   Name collisions in those files are now rejected, but nothing checks
   that the masks, positions and reset values they contain agree with the

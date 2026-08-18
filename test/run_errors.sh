@@ -10,12 +10,13 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 fails=0
 HDR='reg_name,field_name,lsb,msb,access,reset'
+HDRC='reg_name,field_name,lsb,msb,access,reset,comments'
 
 expect_reject() {
     local name="$1"; shift
     printf '%s\n' "$@" > "$TMP/t.csv"
     local out rc
-    out="$(cd "$TMP" && python3 "$GEN" t.csv tst 2>&1)"; rc=$?
+    out="$(cd "$TMP" && python3 "$GEN" t.csv tst --html 2>&1)"; rc=$?
     if [ "$rc" -eq 0 ]; then
         echo "  NOT REJECTED: $name"
         fails=$((fails + 1))
@@ -31,7 +32,7 @@ expect_accept() {
     local name="$1"; shift
     printf '%s\n' "$@" > "$TMP/ok.csv"
     local out rc
-    out="$(cd "$TMP" && python3 "$GEN" ok.csv okmod 2>&1)"; rc=$?
+    out="$(cd "$TMP" && python3 "$GEN" ok.csv okmod --html 2>&1)"; rc=$?
     if [ "$rc" -ne 0 ]; then
         echo "  WRONGLY REJECTED: $name -- $out"
         fails=$((fails + 1))
@@ -58,6 +59,10 @@ expect_reject "unknown access mode"       "$HDR" 'r,a,0,0,RWX,0'
 expect_reject "reg names differ by case"  "$HDR" 'ctrl,a,0,0,RW,0' 'CTRL,b,1,1,RW,0'
 expect_reject "field names differ by case" "$HDR" 'r,mode,0,0,RW,0' 'r,MODE,1,1,RW,0'
 expect_reject "macro collision via _RST"  "$HDR" 'ctrl,x,0,0,RW,1' 'ctrl_x,y,0,0,RW,0'
+# Comment column: an unquoted comma silently truncated the text before.
+expect_reject "unquoted comma in comment" "$HDRC" 'r,a,0,0,RW,0,3-bit mode, HW-writable'
+expect_reject "unclosed markup tag"       "$HDRC" 'r,a,0,0,RW,0,"Unclosed <b>bold"'
+expect_reject "stray closing tag"         "$HDRC" 'r,a,0,0,RW,0,"Stray </i> close"'
 
 echo "  --- must be accepted ---"
 # Verilog reserved words are fine as register/field names: they are only
@@ -68,6 +73,37 @@ expect_accept "keyword as field name"     "$HDR" 'r,initial,0,0,RW,0'
 expect_accept "underscores everywhere"    "$HDR" 'a_b_c,d_e_f,0,0,RW,0'
 expect_accept "consistent upper-case names" "$HDR" 'CTRL,MODE,0,3,RW,0' 'STAT,FLAG,0,0,RO,'
 expect_accept "mixed case, no collision"  "$HDR" 'Ctrl,Mode,0,3,RW,0' 'stat,flag,0,0,RO,'
+expect_accept "quoted comma in comment"   "$HDRC" 'r,a,0,0,RW,0,"3-bit mode, HW-writable"'
+expect_accept "whitelisted markup"        "$HDRC" 'r,a,0,0,RW,0,"Mode.<br><b>bold</b> and <br/> void"'
+expect_accept "unwhitelisted tag escaped" "$HDRC" 'r,a,0,0,RW,0,"<span>x</span> and a < b"'
+
+echo "  --- generated HTML content ---"
+# Accept/reject alone cannot tell escaped output from raw passthrough:
+# both exit 0.  These check what actually lands in the file.
+html_check() {
+    local name="$1" pattern="$2" want="$3"; shift 3
+    printf '%s\n' "$@" > "$TMP/h.csv"
+    (cd "$TMP" && python3 "$GEN" h.csv hmod --html >/dev/null 2>&1)
+    if grep -qF -- "$pattern" "$TMP/hmod.html"; then
+        found=yes
+    else
+        found=no
+    fi
+    if [ "$found" = "$want" ]; then
+        echo "  ok: $name"
+    else
+        echo "  FAIL: $name (expected pattern present=$want, got $found)"
+        fails=$((fails + 1))
+    fi
+}
+
+html_check "'<' escaped in comment"     '&lt; 256'  yes "$HDRC" 'r,a,0,0,RW,0,"count < 256"'
+html_check "'&' escaped in comment"     '&amp;'     yes "$HDRC" 'r,a,0,0,RW,0,"a & b"'
+html_check "raw '<' never emitted"      '< 256'     no  "$HDRC" 'r,a,0,0,RW,0,"count < 256"'
+html_check "<br> survives whitelist"    '<br>'      yes "$HDRC" 'r,a,0,0,RW,0,"one<br>two"'
+html_check "<span> is escaped"          '&lt;span'  yes "$HDRC" 'r,a,0,0,RW,0,"<span>x</span>"'
+html_check "address appears in table"   '0x00'      yes "$HDRC" 'r,a,0,0,RW,0,x'
+html_check "rowspan merges register"    'rowspan="2"' yes "$HDRC" 'r,a,0,0,RW,0,x' 'r,b,1,1,RW,0,y'
 
 if [ "$fails" -ne 0 ]; then
     echo "FAIL: $fails validation case(s) behaved incorrectly."

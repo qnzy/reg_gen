@@ -88,6 +88,18 @@ MUTANTS = [
   '''f"    assign {RDATA} = PSEL ? rdata_mux : {{{dw}{{1'b0}}}};"''',
   '''f"    assign {RDATA} = (PSEL && PENABLE) ? rdata_mux : {{{dw}{{1'b0}}}};"'''),
 
+ ("validation: skip the C-header/.vh macro namespace check",
+  "            for macro in field_macro_names(reg, field, module_name):\n                claim_macro(macro, label)",
+  "            pass"),
+
+ ("html: comment passed through without escaping",
+  "    return _HTML_TAG_RE.sub(r'<\\1>', html.escape(text, quote=False))",
+  "    return text"),
+
+ ("html: reject the overflow-row check (unquoted comma)",
+  "            if row.get(None):",
+  "            if False:"),
+
  ("sync read: rdata_valid asserted a cycle early",
   'L.append(f"            rdata_valid <= {RD_EN};")',
   'L.append(f"            rdata_valid <= 1\'b1;")'),
