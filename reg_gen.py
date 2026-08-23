@@ -141,13 +141,14 @@ NAME VALIDATION:
         (e.g. registers 'ctrl' and 'CTRL')
 
 SOFTWARE ACCESS:
-    A read-modify-write is only safe for RO, RW and RWE.  Writing 1 to a
-    W1C bit clears it, so an RMW that touches any other field in the
-    register writes back every flag it just read and clears them all --
-    including any that arrived between the read and the write.  Write
-    W1C fields directly with a mask of only the bits to clear.  A read
-    of a POR register is a side effect, so an RMW there fires the read
-    pulse as well.  POW1 is safe under RMW only because it reads as 0.
+    A read-modify-write is only safe for RO, RW and RWE.  Reading a W1C
+    register is normal; the hazard is writing back a value that came
+    from a read, since writing 1 to a W1C bit clears it.  An RMW meant
+    to update some other field in the same register acknowledges every
+    flag that was set at the time of the read.  Acknowledging by writing
+    back exactly the bits observed is safe.  A read of a POR register is
+    a side effect, so an RMW there fires the read pulse as well.  POW1
+    is safe under RMW only because it reads as 0.
     See README.md, "Software access patterns".
 
 COMMAND-LINE USAGE:
@@ -2381,12 +2382,12 @@ def generate_c_header(registers, module_name, data_width):
         L.append(" * Read-modify-write caution")
         L.append(" *")
         if w1c_regs:
-            L.append(" * Writing 1 to a W1C bit clears it, so a")
-            L.append(" * read-modify-write of any other field in these")
-            L.append(" * registers writes back every flag it just read and")
-            L.append(" * clears them all, losing any that arrived in")
-            L.append(" * between.  Write W1C fields with a mask of only")
-            L.append(" * the bits to clear, without reading first:")
+            L.append(" * Writing 1 to a W1C bit clears it.  Reading is")
+            L.append(" * fine, but a read-modify-write meant to update")
+            L.append(" * some other field in these registers also")
+            L.append(" * acknowledges every flag set at the time of the")
+            L.append(" * read.  Acknowledge by writing a mask of just the")
+            L.append(" * flags being cleared:")
             for name in w1c_regs:
                 L.append(f" *     {name}")
         if w1c_regs and por_regs:

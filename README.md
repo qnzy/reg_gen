@@ -278,18 +278,33 @@ which is correct for RO, RW and RWE, and wrong for the rest:
 | RO   | n/a               | read only |
 | RW   | safe              | RMW |
 | RWE  | safe              | RMW |
-| W1C  | **destructive**   | masked write, no read |
-| POW1 | safe by accident  | masked write, no read |
+| W1C  | **destructive**   | write an explicit acknowledge mask |
+| POW1 | safe by accident  | write only the bits to pulse |
 | POR  | **side effect**   | avoid RMW on the register |
 
-**W1C is the dangerous one.** Writing 1 to a W1C bit clears it, so a
-read-modify-write that touches any other field in the register writes
-back every flag it just read and clears all of them. An interrupt that
-arrived between the read and the write is lost as well. The hardware
-precedence rule protects against a *concurrent* hardware set, but it
-cannot protect against software writing back a value it read a moment
-earlier. Write W1C fields directly with a mask containing only the bits
-to clear, and never read first.
+**W1C is the dangerous one.** Reading a W1C register is entirely normal
+— it is how software learns which events fired. The hazard is writing
+back a value that came from a read, because writing 1 to a W1C bit
+clears it. A read-modify-write intended to update some *other* field in
+the same register therefore acknowledges every flag that happened to be
+set at the time of the read:
+
+```c
+v = read(STAT);                      /* flags 0b1010 are pending  */
+write(STAT, (v & 0x0F) | (5 << 4));  /* meant to set cfg = 5 ...  */
+                                     /* ... also cleared both flags */
+```
+
+The normal acknowledge idiom is safe, and is worth distinguishing from
+the above. Reading the register and writing back exactly the bits you
+observed clears those and only those. A flag that arrives after the
+read is not present in the value written, so it is not cleared, and the
+hardware precedence rule preserves one arriving in the same cycle as the
+write.
+
+The practical rules: give W1C fields their own register wherever
+possible, and when acknowledging, write a mask of the flags being
+acknowledged rather than a read-back of the whole register.
 
 **POR** makes the read half of an RMW a side effect: an attempted write
 to any field in that register also fires the read pulse. Prefer keeping
