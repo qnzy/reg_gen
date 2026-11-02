@@ -15,6 +15,7 @@
 //   sda_out is wired to 0; OE alone controls the line.
 //
 // Timing: sys_clk >= 8 * scl REQUIRED; >= 10 * scl recommended.
+//         Also tHD;STA > (HOLD_CYC + 1) sys_clk periods (see below).
 //
 //   All I2C inputs are 2-FF synchronised.  Driving SDA in response to an
 //   SCL edge costs 2 cycles (synchroniser) + 1 (edge detect) + 1 (sda_oe
@@ -25,6 +26,31 @@
 //   at the device-address byte -- a loud failure, unlike the SPI case.
 //   Verified by simulation over a phase sweep in test/i2c_if_tb.v.
 //
+// START/STOP detection (parameter HOLD_CYC, T = sys_clk period):
+//   An SDA edge while SCL reads high only counts as START/STOP once SCL
+//   has stayed high for HOLD_CYC further cycles; if SCL falls first, the
+//   edge was a data change racing the SCL fall and is ignored.  This is
+//   the receiver-side hold that UM10204 requires, since a transmitter may
+//   change SDA with zero hold after SCL falls.
+//
+//     - Tolerates SDA changing up to HOLD_CYC * T before the slave sees
+//       SCL fall (pin-to-pin skew, slow SCL fall edge).  UM10204 asks
+//       receivers to bridge 300 ns, i.e. HOLD_CYC >= ceil(300 ns / T).
+//     - Requires the master's tHD;STA (START to first SCL fall) to exceed
+//       (HOLD_CYC + 1) * T.  UM10204 minimum: 4.0 us Standard-mode,
+//       0.6 us Fast-mode.
+//     - Delays START/STOP recognition by HOLD_CYC cycles; nothing else.
+//
+//   Example, Fast-mode with the full 300 ns: T = 100 ns (10 MHz) gives
+//   HOLD_CYC = 3 and needs tHD;STA > 400 ns -- fine.
+//
+//   The default (1) needs tHD;STA > 2 T.  At the recommended >= 10x that
+//   holds for any spec-compliant master (Fast-mode: 2 x 250 ns < 0.6 us).
+//   At exactly 8x Fast-mode (T = 312 ns) it does not hold against a
+//   master running tHD;STA at its 0.6 us minimum, and no HOLD_CYC >= 1
+//   bridges 300 ns there either -- run sys_clk faster.
+//   Limits verified over all sys_clk phases by 'make i2c-sweep'.
+//
 // Register interface (reg_gen simple combinatorial):
 //   addr  [6:0]  — combinatorial, valid when wr_en or rd_en asserted
 //   wr_en        — one sys_clk pulse per written byte
@@ -34,7 +60,11 @@
 //   rdata [7:0]  — combinatorial from register block
 // =============================================================================
 
-module i2c_slave (
+module i2c_slave #(
+    // START/STOP confirmation window, in sys_clk cycles (>= 1).  See the
+    // "START/STOP detection" note in the header for how to choose it.
+    parameter HOLD_CYC = 1
+) (
     input  wire        sys_clk,
     input  wire        rst_n,
 
@@ -89,10 +119,54 @@ end
 wire scl_rise =  scl_s & ~scl_prev;
 wire scl_fall = ~scl_s &  scl_prev;
 
+// ---------------------------------------------------------------------------
+// START/STOP detection with a confirmation window
+//
 // START: SDA falls while SCL high  (includes repeated START)
 // STOP:  SDA rises while SCL high
-wire i2c_start = ~sda_s &  sda_prev & scl_s;
-wire i2c_stop  =  sda_s & ~sda_prev & scl_s;
+//
+// An SDA edge seen while SCL reads high is only a *candidate*.  The
+// transmitter may change SDA with zero hold after SCL falls (UM10204
+// tHD;DAT min = 0), and the receiver must bridge the SCL fall itself.
+// If SCL is seen to fall within HOLD_CYC cycles of the SDA edge, the edge
+// was an ordinary data change racing the SCL fall and is discarded;
+// only if SCL stays high for HOLD_CYC further cycles is the condition
+// confirmed.  Data sampling on scl_rise is unaffected.
+//
+// A plain extra delay on SDA would not work: the setup side allows SDA
+// to change as little as tSU;DAT (100 ns in Fast-mode) before SCL rises,
+// so a delayed SDA would show that change after SCL went high and turn
+// ordinary data bits into false START/STOP conditions.
+// ---------------------------------------------------------------------------
+localparam CW = (HOLD_CYC < 2) ? 1 : $clog2(HOLD_CYC);
+
+wire cand_start = ~sda_s &  sda_prev & scl_s;
+wire cand_stop  =  sda_s & ~sda_prev & scl_s;
+
+reg          cond_pend;   // candidate waiting for confirmation
+reg          cond_start;  // 1 = START candidate, 0 = STOP candidate
+reg [CW-1:0] cond_cnt;    // cycles still to go, minus one
+
+always @(posedge sys_clk or negedge rst_n) begin
+    if (!rst_n) begin
+        cond_pend  <= 1'b0;
+        cond_start <= 1'b0;
+        cond_cnt   <= {CW{1'b0}};
+    end else if (cand_start | cand_stop) begin
+        cond_pend  <= 1'b1;
+        cond_start <= cand_start;
+        cond_cnt   <= HOLD_CYC - 1;
+    end else if (cond_pend) begin
+        if (!scl_s || cond_cnt == {CW{1'b0}})
+            cond_pend <= 1'b0;      // discarded, or confirmed this cycle
+        else
+            cond_cnt  <= cond_cnt - 1'b1;
+    end
+end
+
+wire cond_ok    = cond_pend & scl_s & (cond_cnt == {CW{1'b0}});
+wire i2c_start  = cond_ok &  cond_start;
+wire i2c_stop   = cond_ok & ~cond_start;
 
 // ---------------------------------------------------------------------------
 // State encoding

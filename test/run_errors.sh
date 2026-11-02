@@ -54,6 +54,7 @@ expect_reject "POW1 wider than 1 bit"     "$HDR" 'r,a,0,1,POW1,0'
 expect_reject "RO with a reset value"     "$HDR" 'r,a,0,0,RO,1'
 expect_reject "reset too wide for field"  "$HDR" 'r,a,0,1,RW,0xFF'
 expect_reject "unknown access mode"       "$HDR" 'r,a,0,0,RWX,0'
+expect_reject "RWE enable vs RO port"     "$HDR" 'r,x,0,0,RWE,0' 'r,x_we,1,1,RO,'
 # The C header and .vh fold names to upper case, so these collide there
 # even though the Verilog ports they generate are distinct and legal.
 expect_reject "reg names differ by case"  "$HDR" 'ctrl,a,0,0,RW,0' 'CTRL,b,1,1,RW,0'
@@ -122,6 +123,26 @@ h_check "RMW caution present with W1C"  'Read-modify-write' yes "$HDR" 'r,f,0,3,
 h_check "RMW caution present with POR"  'Read-modify-write' yes "$HDR" 'r,f,0,3,RO,' 'r,,,,POR,'
 h_check "RMW caution absent otherwise"  'Read-modify-write' no  "$HDR" 'r,f,0,3,RW,0'
 h_check "affected register named"       ' *     r'          yes "$HDR" 'r,f,0,3,W1C,0'
+
+# Constants are unsigned (MISRA C:2012 Rule 7.2); positions stay plain int
+h_check_re() {
+    local name="$1" pattern="$2" want="$3"; shift 3
+    printf '%s\n' "$@" > "$TMP/h.csv"
+    (cd "$TMP" && python3 "$GEN" h.csv hmod --c-header >/dev/null 2>&1)
+    if grep -qE -- "$pattern" "$TMP/hmod.h"; then found=yes; else found=no; fi
+    if [ "$found" = "$want" ]; then
+        echo "  ok: $name"
+    else
+        echo "  FAIL: $name (expected present=$want, got $found)"
+        fails=$((fails + 1))
+    fi
+}
+h_check_re "ADDR has U suffix"          '_R_ADDR +0x00U$'   yes "$HDR" 'r,f,4,7,RW,0x5'
+h_check_re "MSK has U suffix"           '_R_F_MSK +0xF0U$'  yes "$HDR" 'r,f,4,7,RW,0x5'
+h_check_re "field RST has U suffix"     '_R_F_RST +0x5U$'   yes "$HDR" 'r,f,4,7,RW,0x5'
+h_check_re "register RST has U suffix"  '_R_RST +0x50U$'    yes "$HDR" 'r,f,4,7,RW,0x5'
+h_check_re "POS is plain int"           '_R_F_POS +4$'      yes "$HDR" 'r,f,4,7,RW,0x5'
+h_check_re "no unsuffixed hex constant" ' 0x[0-9A-F]+$'     no  "$HDR" 'r,f,4,7,RW,0x5'
 
 if [ "$fails" -ne 0 ]; then
     echo "FAIL: $fails validation case(s) behaved incorrectly."

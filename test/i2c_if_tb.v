@@ -7,6 +7,17 @@ module i2c_if_tb;
     parameter  SYS_HALF = 5;      // 100 MHz sys_clk
     parameter  Q        = 50;     // quarter SCL period
     parameter  PHASE    = 0;      // scl-vs-sys_clk phase offset (ns)
+    // Master SDA hold after SCL falls (ns).  UM10204 allows 0 for the
+    // transmitter; the receiver must bridge the SCL fall itself.
+    parameter  HOLD     = Q;
+    // START hold: SDA fall to SCL fall (ns)
+    parameter  THD_STA  = 2*Q;
+    // Extra delay on SCL as seen by the slave only (ns): models a slower
+    // SCL fall at the slave's input threshold, the case where a zero-hold
+    // SDA change reaches the slave while it still sees SCL high.
+    parameter  SKEW     = 0;
+    // Slave START/STOP confirmation window (sys_clk cycles)
+    parameter  HOLD_CYC = 3;
     localparam DEV      = 7'h20;
 
     reg sys_clk = 0, rst_n = 0;
@@ -17,15 +28,16 @@ module i2c_if_tb;
     reg  sda_m_oe = 1'b0;         // master pulls SDA low when 1
     wire sda_s_oe;                // slave  pulls SDA low when 1
     wire sda = (sda_m_oe | sda_s_oe) ? 1'b0 : 1'b1;
-    wire scl = scl_m;
+    wire scl_slv;
+    assign #(SKEW) scl_slv = scl_m;
 
     wire [6:0] addr;
     wire       wr_en, rd_en;
     wire [7:0] wdata, rdata;
 
-    i2c_slave dut (
+    i2c_slave #(.HOLD_CYC(HOLD_CYC)) dut (
         .sys_clk(sys_clk), .rst_n(rst_n),
-        .scl(scl), .sda_in(sda), .sda_out(), .sda_oe(sda_s_oe),
+        .scl(scl_slv), .sda_in(sda), .sda_out(), .sda_oe(sda_s_oe),
         .i2c_addr(DEV),
         .addr(addr), .wr_en(wr_en), .rd_en(rd_en),
         .wdata(wdata), .rdata(rdata)
@@ -59,17 +71,21 @@ module i2c_if_tb;
         end
     endtask
 
+    // From idle (SCL high) or after a byte (SCL low): release SDA while
+    // SCL is low, raise SCL, then SDA falls while SCL is high.
     task i2c_start;
         begin
-            sda_m_oe = 1'b0; scl_m = 1'b1; #(2*Q);
-            sda_m_oe = 1'b1;               #(2*Q);   // SDA falls, SCL high
+            sda_m_oe = 1'b0;               #Q;
+            scl_m    = 1'b1;               #(2*Q);
+            sda_m_oe = 1'b1;               #(THD_STA); // SDA falls, SCL high
             scl_m    = 1'b0;               #(2*Q);
         end
     endtask
 
     task i2c_stop;
         begin
-            scl_m = 1'b0; sda_m_oe = 1'b1; #(2*Q);
+            scl_m = 1'b0;    #(HOLD);
+            sda_m_oe = 1'b1; #(2*Q - HOLD);
             scl_m = 1'b1;                  #(2*Q);
             sda_m_oe = 1'b0;               #(4*Q);   // SDA rises, SCL high
         end
@@ -82,12 +98,13 @@ module i2c_if_tb;
         integer i;
         begin
             for (i = 7; i >= 0; i = i - 1) begin
-                scl_m = 1'b0;      #Q;
-                sda_m_oe = ~d[i];  #Q;      // drive bit while SCL low
+                scl_m = 1'b0;      #(HOLD);
+                sda_m_oe = ~d[i];  #(2*Q - HOLD);   // drive bit while SCL low
                 scl_m = 1'b1;      #(2*Q);
             end
             // ACK slot: master releases, slave drives
-            scl_m = 1'b0; sda_m_oe = 1'b0; #(2*Q);
+            scl_m = 1'b0;     #(HOLD);
+            sda_m_oe = 1'b0;  #(2*Q - HOLD);
             scl_m = 1'b1;                  #Q;
             ack = sda;
             #Q;
@@ -108,11 +125,11 @@ module i2c_if_tb;
                 d[i]  = sda;              // sample while SCL high
                 #Q;
             end
-            scl_m = 1'b0;  #Q;
-            sda_m_oe = send_ack;  #Q;     // ACK = pull low
+            scl_m = 1'b0;  #(HOLD);
+            sda_m_oe = send_ack;  #(2*Q - HOLD);     // ACK = pull low
             scl_m = 1'b1;  #(2*Q);
-            scl_m = 1'b0;  #Q;
-            sda_m_oe = 1'b0;  #Q;
+            scl_m = 1'b0;  #(HOLD);
+            sda_m_oe = 1'b0;  #(2*Q - HOLD);
         end
     endtask
 
@@ -211,7 +228,7 @@ module i2c_if_tb;
     end
 
     initial begin
-        #5_000_000;
+        #50_000_000;
         $display("FAIL: I2C testbench timeout");
         $finish;
     end

@@ -4,3 +4,4 @@ cmd,go,0,0,POW1,0,start strobe
 st,val,0,7,RO,,status input
 st,,,,POR,,read pulse
 cfg,val,0,7,RW,0xA5,config byte with non-zero reset
+hw,val,0,7,RWE,0x3C,"hardware-writable byte"

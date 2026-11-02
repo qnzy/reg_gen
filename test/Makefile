@@ -1,6 +1,8 @@
 #!/usr/bin/make -f
 # reg_gen.py test suite
 # Run:  make test        -- run all configurations
+#       make lint        -- yosys + C99 header checks (needs yosys, gcc)
+#       make i2c-sweep   -- I2C timing characterisation (slow)
 #       make clean       -- remove generated files
 #       make waves-XXX   -- open waveform for config XXX
 
@@ -21,7 +23,7 @@ CONFIGS = \
 	regs_16a_apb_stride \
 	regs_8s_level
 
-.PHONY: test clean errors indep indep-apb serial mutate $(CONFIGS)
+.PHONY: test clean errors lint indep indep-apb serial i2c-sweep mutate $(CONFIGS)
 
 test: $(CONFIGS) indep indep-apb serial errors
 	@echo ""
@@ -101,6 +103,7 @@ clean:
 	# NOTE: indep_tb.v is checked in -- do not use a blanket 'rm -f *.v'
 	rm -f $(CONFIGS:%=%.v) $(CONFIGS:%=%_tb.v) regs_indep.v regs_indep_apb.v regs_if.v
 	rm -f *.vh *.h *.sim *.vcd *.log
+	rm -rf lint_out
 
 # --- 8-bit simple, level-qualified POW1/POR strobes ---
 regs_8s_level: test_all.csv
@@ -142,11 +145,36 @@ serial: if_regs.csv spi_if_tb.v i2c_if_tb.v
 	$(IV) -o i2c_if.sim ../if/i2c_slave.v regs_if.v i2c_if_tb.v
 	$(VVP) i2c_if.sim | tee i2c_if.log
 	@grep -q "PASS" i2c_if.log
+	@echo "---- I2C: zero SDA hold, slave sees SCL 30 ns late (HOLD_CYC=3) ----"
+	$(IV) -P i2c_if_tb.HOLD=0 -P i2c_if_tb.SKEW=30 -o i2c_if_skew.sim ../if/i2c_slave.v regs_if.v i2c_if_tb.v
+	$(VVP) i2c_if_skew.sim > i2c_if_skew.log
+	@grep -q "PASS" i2c_if_skew.log && echo "PASS: I2C zero-hold/skew checks passed."
+	@echo "---- I2C: minimum START hold, tHD;STA = 41 ns (HOLD_CYC=3) ----"
+	$(IV) -P i2c_if_tb.THD_STA=41 -P i2c_if_tb.PHASE=7 -o i2c_if_thd.sim ../if/i2c_slave.v regs_if.v i2c_if_tb.v
+	$(VVP) i2c_if_thd.sim > i2c_if_thd.log
+	@grep -q "PASS" i2c_if_thd.log && echo "PASS: I2C minimum tHD;STA checks passed."
 
 # --- CSV validation: every case below must be rejected ----------------
 errors:
 	@echo "==== error detection ===="
 	@bash ./run_errors.sh
+
+# --- static checks (not part of 'make test') --------------------------
+# Yosys synth + check -assert over every CSV x interface x pulse mode and
+# both serial slaves, failing on any warning; C99 compile of every
+# generated header.  Separate because it needs yosys and a C compiler.
+lint:
+	@echo "==== lint ===="
+	@bash ./lint.sh
+
+# --- I2C timing characterisation (not part of 'make test') -----------
+# Sweeps HOLD_CYC against SDA/SCL skew, tHD;STA and the sys_clk/SCL
+# ratio over every sys_clk phase, and asserts the limits documented in
+# if/i2c_slave.v.  Takes about a minute.
+i2c-sweep: if_regs.csv i2c_if_tb.v
+	@echo "==== I2C timing sweep ===="
+	$(GEN) if_regs.csv regs_if --addr-width 7
+	python3 ./i2c_sweep.py
 
 # --- mutation testing (not part of 'make test') -----------------------
 # Injects known bugs into a copy of the generator one at a time and

@@ -8,3 +8,5 @@ test/regs_*.h
 test/*.log
 test/*.sim
 test/*.vcd
+test/lint_out/
+test/__pycache__/

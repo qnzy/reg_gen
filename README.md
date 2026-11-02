@@ -20,6 +20,9 @@ python reg_gen.py regs.csv my_regs --sync --testbench
 
 # Run test suite (requires iverilog)
 cd test && make test
+
+# Static checks: Yosys on all generated variants + C99 header compile
+cd test && make lint
 ```
 
 ## Requirements
@@ -27,6 +30,7 @@ cd test && make test
 - Python 3.6+  (stdlib only, no external dependencies)
 - Icarus Verilog (`iverilog`, `vvp`) for testbench simulation
 - GTKWave for waveform viewing (optional)
+- Yosys and a C99 compiler for `make lint` (optional)
 
 
 ## Command-line reference
@@ -43,7 +47,7 @@ python reg_gen.py <csv_file> <module_name> [options]
 | `--base-addr ADDR`   | 0x00             | Base address (hex or decimal)               |
 | `--addr-width W`     | 8                | Address bus width in bits (1–32)            |
 | `--addr-stride N`    | data_width / 8   | Address stride in bytes                     |
-| `--pulse-mode MODE`  | `edge`           | POW1/POR strobe qualification: `edge` or `level` |
+| `--pulse-mode MODE`  | `edge`           | Strobe qualification for POW1, POR, W1C, RWE and the sync read: `edge` or `level` |
 | `--output FILE`      | `<module>.v`     | Verilog output file                         |
 | `--c-header [FILE]`  | off / `<mod>.h`  | Generate C header with defines              |
 | `--vh-include [FILE]`| off / `<mod>.vh` | Generate Verilog include with localparams   |
@@ -185,16 +189,21 @@ Port:    output reg [w-1:0] <reg>_<field>_o
 
 ### RWE — Read-Write External
 
-Like RW, but hardware can also write.  A per-field active-low write
-enable (`we_n`) and data input (`_i`) are provided.  When `we_n` is
-asserted (low), the hardware data takes priority over a simultaneous
-bus write.  Each RWE field gets its own always block so `we_n` strobes
-are independent.
+Like RW, but hardware can also write.  A per-field active-high write
+enable (`_we_i`) and data input (`_i`) are provided.  When `_we_i` is
+high, the hardware data takes priority over a simultaneous bus write.
+Each RWE field gets its own always block so the enables are independent.
+
+The enable is active-high so that the usual tie-off of an unused input
+(0) leaves the bus in control.  Earlier versions used an active-low
+`_we_n`; tied to 0 that made the field permanently hardware-owned and
+silently discarded every bus write.  **Breaking change:** existing
+instantiations must invert their enable.
 
 ```
 Ports:   output reg  [w-1:0] <reg>_<field>_o
          input  wire [w-1:0] <reg>_<field>_i
-         input  wire         <reg>_<field>_we_n
+         input  wire         <reg>_<field>_we_i
 ```
 
 ### W1C — Write-1-to-Clear
@@ -341,7 +350,9 @@ is only used to trigger POR side-effects.
 
 With `--sync`, `rdata` is registered: valid one clock cycle after
 `rd_en` is asserted, indicated by `rdata_valid` going high for one
-cycle.  Cannot be combined with `--apb`.
+cycle.  The capture follows `--pulse-mode` (see Strobe qualification):
+with the default `edge`, a held `rd_en` captures once and gives one
+`rdata_valid` pulse.  Cannot be combined with `--apb`.
 
 ### APB (`--apb`)
 
@@ -395,11 +406,11 @@ that samples early.
 
 ## Strobe qualification
 
-POW1 and POR outputs must pulse once per bus transaction.  Qualifying
-them with the raw `wr_en`/`rd_en` level would emit one pulse for every
-cycle the strobe is high, so a master that holds `wr_en` for three cycles
-would fire a command strobe three times.  By default the generator
-therefore inserts a rising-edge detect:
+Some updates must happen once per bus transaction, not once per cycle
+the strobe is high.  A master that holds `wr_en` for three cycles would
+otherwise fire a command strobe three times, or — worse — re-apply a
+W1C acknowledge after a new event arrived and silently discard it.  By
+default the generator therefore inserts a rising-edge detect:
 
 ```verilog
 always @(posedge clk or negedge rst_n)
@@ -409,25 +420,36 @@ always @(posedge clk or negedge rst_n)
 wire wr_stb = wr_en & ~wr_en_d;
 ```
 
+In edge mode the following use `wr_stb` / `rd_stb`:
+
+| Update | Why it is edge-qualified |
+| ------ | ------------------------ |
+| POW1 pulse | one pulse per transaction |
+| W1C clear | a repeated clear would erase an event set after the first edge |
+| RWE bus write | a repeated bus write would overwrite a later hardware write |
+| POR pulse | one pulse per transaction |
+| `--sync` read capture, `rdata_valid` | one capture and one valid per read |
+
+RW stays level-qualified: rewriting the same value is harmless.
+
 For a single-cycle strobe the timing is **identical** to the
 level-qualified version: on the first edge at which `wr_en` is high,
-`wr_en_d` is still 0, so the pulse appears in exactly the same cycle as
-before.  The cost is two flip-flops (one for `wr_en_d`, one for
-`rd_en_d`, and only when POW1 or POR fields are present).
+`wr_en_d` is still 0, so the update happens in exactly the same cycle.
+The cost is up to two flip-flops (`wr_en_d`, `rd_en_d`), emitted only
+when a field or option above needs them.
 
 The assumption this introduces is that the strobe returns low between
 transactions.  That always holds for APB, where `PENABLE` drops between
 transfers, and for any conventional single-cycle strobe.  It does *not*
 hold for a master that keeps `wr_en` asserted across back-to-back
-writes — under `--pulse-mode edge` such a master gets one pulse for the
+writes — under `--pulse-mode edge` such a master gets one update for the
 whole burst.  If your bus works that way, use `--pulse-mode level`,
-which qualifies on the raw strobe level and emits one pulse per active
-cycle.
+which qualifies on the raw strobe level.
 
 | `--pulse-mode` | Qualifier | 1-cycle strobe | 3-cycle strobe | Extra flops |
 | -------------- | --------- | -------------- | -------------- | ----------- |
-| `edge` (default) | `wr_en & ~wr_en_d` | 1 pulse | 1 pulse | 2 |
-| `level`          | `wr_en`            | 1 pulse | 3 pulses | 0 |
+| `edge` (default) | `wr_en & ~wr_en_d` | 1 update | 1 update | ≤ 2 |
+| `level`          | `wr_en`            | 1 update | 3 updates | 0 |
 
 ## HTML register map
 
@@ -474,6 +496,7 @@ The base address must be aligned to the stride.
 |--------|--------------------------------------|------------|
 | RO     | `<reg>_<field>_i`                    | input      |
 | RW     | `<reg>_<field>_o`                    | output reg |
+| RWE    | `<reg>_<field>_o`, `<reg>_<field>_i`, `<reg>_<field>_we_i` | out reg, in, in |
 | W1C    | `<reg>_<field>_o`, `<reg>_<field>_set_i` | out reg, in |
 | POW1   | `<reg>_<field>_p_o`                  | output reg |
 | POR    | `<reg>_rd_pulse_o`                   | output reg |
@@ -494,12 +517,18 @@ position), field bit positions, field reset values, and whole-register
 reset values.  The prefix is `<MODULE_NAME>_<REG>_<FIELD>_`.
 
 ```c
-#define MY_REGS_CONTROL_ADDR            0x00
-#define MY_REGS_CONTROL_ENABLE_MSK      0x01
+#define MY_REGS_CONTROL_ADDR            0x00U
+#define MY_REGS_CONTROL_ENABLE_MSK      0x01U
 #define MY_REGS_CONTROL_ENABLE_POS      0
-#define MY_REGS_CONTROL_ENABLE_RST      0x0
-#define MY_REGS_CONTROL_RST             0x0B   /* composite reset */
+#define MY_REGS_CONTROL_ENABLE_RST      0x0U
+#define MY_REGS_CONTROL_RST             0x0BU  /* composite reset */
 ```
+
+Addresses, masks and reset values carry a `U` suffix (MISRA C:2012
+Rule 7.2); positions are plain `int` shift counts.  `UL` is not needed:
+a `U`-suffixed hex constant that does not fit `unsigned int` takes
+`unsigned long` (C99 6.4.4.1), so 32-bit masks are correct on targets
+with a 16-bit `int`.
 
 Masks are shifted to position, ready for use in read-modify-write:
 
@@ -539,7 +568,7 @@ Tests performed:
   asserts one cycle after `rd_en` and deasserts the cycle after.
 - **RW/RWE write/readback** — writes all-ones and all-zeros to each
   RW/RWE register, reads back and verifies.
-- **RWE hardware write** — drives `_i` and asserts `_we_n`, verifies
+- **RWE hardware write** — drives `_i` and asserts `_we_i`, verifies
   hardware data takes effect.  Then tests simultaneous bus + hardware
   write and verifies hardware wins.
 - **RO passthrough** — drives RO input ports to all-ones and all-zeros,
@@ -553,8 +582,12 @@ Tests performed:
 - **POR** — reads register, verifies pulse is high for one cycle, then
   auto-clears.
 - **Held strobe** — holds `wr_en`/`rd_en` high for three cycles and
-  counts the resulting POW1/POR pulses (simple interface only; a legal
-  APB transfer cannot hold the strobe).
+  counts the resulting POW1/POR pulses and, with `--sync`, the
+  `rdata_valid` pulses.  Also holds a W1C acknowledge while a new event
+  arrives after the first edge, and holds a bus write to an RWE field
+  while hardware writes it after the first edge: in edge mode the event
+  and the hardware value must survive.
+  (Simple interface only; a legal APB transfer cannot hold the strobe.)
 - **Undefined address** — reads an unallocated address, verifies 0.
 
 The testbench prints `PASS` or `FAIL` with a count of errors.  VCD
@@ -623,7 +656,10 @@ Two targets exist to cover that gap:
   expectations come from this README rather than from the generator. It
   covers W1C set/clear priority (including partial and concurrent
   cases), POW1/POR pulse timing and width, write-0 and wrong-address
-  non-effects, and the held-strobe cases.
+  non-effects, RWE enable polarity and hardware priority, and the
+  held-strobe cases: one POW1/POR pulse, a W1C acknowledge that must not
+  erase an event raised mid-hold, and a held bus write that must not
+  overwrite a later hardware write to an RWE field.
 - `make indep-apb` builds `test/indep_apb_tb.v`, the APB counterpart.
   It covers `PRDATA` gating, validity across both bus phases, that no
   write commits without `PSEL` and `PENABLE` together, and one strobe
@@ -632,19 +668,29 @@ Two targets exist to cover that gap:
   bus-functional models for `if/spi_slave.v` and `if/i2c_slave.v` driving
   a generated register block. They cover burst read and write with
   address auto-increment, read side-effect accounting, device-address
-  matching, and pad-enable gating.
+  matching, and pad-enable gating. The I2C model is also run with zero
+  SDA hold and the slave seeing SCL late, and with a minimum-length
+  START hold, to exercise the START/STOP confirmation window.
+- `make i2c-sweep` (not part of `make test`) sweeps the I2C slave's
+  `HOLD_CYC` against skew, tHD;STA and clock ratio over every sys_clk
+  phase and asserts the limits documented in `if/i2c_slave.v`.
+- `make lint` (not part of `make test`) runs Yosys over every test CSV
+  in every interface and pulse mode, plus both serial slaves, and fails
+  on any warning; it also compiles every generated C header as C99 with
+  `-Wall -Wextra -pedantic -Werror`.
 - `make errors` runs `test/run_errors.sh`, which asserts that every
   malformed CSV is rejected with a non-zero exit status *and* that legal
   ones — such as a register named `config` — are still accepted.
 
-Coverage is measured by mutation testing. `make mutate` injects fifteen
-deliberate bugs into a throwaway copy of the generator, one at a time,
-and reports which target catches each. All fifteen are caught. It is not
-part of `make test` because it rebuilds the whole suite once per mutant.
-Three results are worth knowing:
+Coverage is measured by mutation testing. `make mutate` injects
+twenty-one deliberate bugs into a throwaway copy of the generator (or of
+`if/i2c_slave.v`), one at a time, and reports which target catches each.
+All twenty-one are caught. It is not part of `make test` because it
+rebuilds the suite once per mutant. Results worth knowing:
 
-- An off-by-one in `assign_addresses` is caught **only** by
-  `indep_tb.v`. The generated testbenches compute their expected
+- An off-by-one in `assign_addresses` is caught **only** by the
+  hand-written testbenches (`indep_tb.v`, `indep_apb_tb.v`, and the
+  serial BFMs). The generated testbenches compute their expected
   addresses with the same code the RTL uses, so both move together and
   the bug is invisible to them.
 - Both `PRDATA` gating mutants — removing the gate, and narrowing it to
@@ -655,6 +701,9 @@ Three results are worth knowing:
   asserting reset *between* clock edges and checking the outputs before
   the next edge. A plain "reset works" test passes either way, so
   `indep_tb.v` does it the discriminating way.
+- Removing the I2C START/STOP confirmation window is caught **only** by
+  the zero-hold, skewed-SCL run in `make serial`. With ideal zero-delay
+  wiring and a non-zero SDA hold, the unprotected slave passes.
 
 ```
 cd test
@@ -663,6 +712,8 @@ make indep      # hand-written semantic checks (simple interface)
 make indep-apb  # hand-written semantic checks (APB)
 make serial     # SPI/I2C interface integration checks
 make errors     # CSV validation checks only
+make lint       # Yosys + C99 header checks (needs yosys, gcc)
+make i2c-sweep  # I2C timing characterisation (not part of 'make test')
 make mutate     # mutation testing (slow, not part of 'make test')
 make clean      # remove generated files
 make waves-regs_8s_simple_tb   # open waveform in GTKWave
@@ -699,14 +750,16 @@ do, and where the verification stops.
 
 ### Verification boundaries
 
-- Everything is verified with Icarus Verilog and elaborated with Yosys.
-  No other simulator or synthesis tool has been run against the output.
+- Everything is simulated with Icarus Verilog and synthesised with
+  Yosys (`make lint`, warning-free). No other simulator or synthesis
+  tool has been run against the output.
 - The HTML output is checked for escaping, `rowspan` and address
   content, but not rendered or diffed against a reference. Its
   appearance in a browser or after conversion is unverified by the
   suite.
 - The **values in the C header and Verilog include are not tested.**
-  Name collisions in those files are now rejected, but nothing checks
+  Name collisions are rejected and the header is compiled as C99 by
+  `make lint`, but nothing checks
   that the masks, positions and reset values they contain agree with the
   register block. Firmware consumes these defines, so a mismatch would
   surface late; cross-check them if you rely on them.
@@ -718,6 +771,15 @@ do, and where the verification stops.
   for SPI and `>= 8 * scl` for I2C. Below those ratios SPI silently
   corrupts read data while writes continue to work; I2C fails outright
   at the device-address ACK. Leave margin.
+- The I2C slave's START/STOP confirmation window (`HOLD_CYC`, default 1)
+  tolerates SDA changing up to `HOLD_CYC` sys_clk periods before the
+  slave sees SCL fall, and requires the master's tHD;STA to exceed
+  `HOLD_CYC + 1` periods. UM10204 asks receivers to bridge 300 ns, so
+  choose `HOLD_CYC >= ceil(300 ns * f_sys)` within that bound. At exactly
+  8x Fast-mode no value satisfies both against a master running tHD;STA
+  at its 0.6 µs minimum; see the header of `if/i2c_slave.v`. These
+  limits come from simulation (`make i2c-sweep`), not from analysis of
+  real pad behaviour.
 
 The generated RTL is short, flat and readable by design. Reviewing the
 output for a new register map is cheap and is the recommended safety
@@ -740,6 +802,8 @@ test/
     spi_if_tb.v         # SPI master BFM + integration checks
     i2c_if_tb.v         # I2C master BFM + integration checks
     run_errors.sh       # CSV validation checks
+    lint.sh             # Yosys + C99 header checks ('make lint')
+    i2c_sweep.py        # I2C timing characterisation ('make i2c-sweep')
     mutate.py           # mutation testing harness
 if/
     i2c_slave.v         # I2C slave compatible with simple combinatorial registers

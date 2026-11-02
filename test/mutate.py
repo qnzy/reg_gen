@@ -11,9 +11,10 @@ whole suite once per mutant.  Run it with `make mutate`, or directly:
     python3 mutate.py
 
 Adding a mutant: append an (name, old_substring, new_substring) tuple to
-MUTANTS below.  The substrings are matched against reg_gen.py source, so
-they must be unique; a mutation that does not apply is reported rather
-than silently skipped.
+MUTANTS below.  The substrings are matched against reg_gen.py source (or
+against the file named by an optional fourth element, relative to the
+repository root); only the first occurrence is replaced, and a mutation
+that does not apply is reported rather than silently skipped.
 """
 import os, shutil, subprocess, sys, tempfile
 
@@ -23,10 +24,10 @@ SRC = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # (name, old_substring, new_substring)
 MUTANTS = [
  ("W1C: software clear beats hardware set",
-  '''f"(({WR_EN} && ({ADDR} == {addr_lit})) ? "
+  '''f"(({WR_QUAL} && ({ADDR} == {addr_lit})) ? "
                     f"({oname} & ~{wslice}) : "
                     f"{oname}) | {sname};"''',
-  '''f"(({WR_EN} && ({ADDR} == {addr_lit})) ? "
+  '''f"(({WR_QUAL} && ({ADDR} == {addr_lit})) ? "
                     f"(({oname} | {sname}) & ~{wslice}) : "
                     f"({oname} | {sname}));"'''),
 
@@ -40,10 +41,10 @@ MUTANTS = [
 
  ("RWE: bus write beats hardware write",
   '''L.append(
-                        f"        else if (!{hw_we})"
+                        f"        else if ({hw_we})"
                     )''',
   '''L.append(
-                        f"        else if (!{hw_we} && !({WR_EN} && {ADDR} == {addr_lit}))"
+                        f"        else if ({hw_we} && !({WR_QUAL} && {ADDR} == {addr_lit}))"
                     )'''),
 
  ("W1C: write-0 also clears (mask inverted)",
@@ -101,12 +102,51 @@ MUTANTS = [
   "            if False:"),
 
  ("sync read: rdata_valid asserted a cycle early",
-  'L.append(f"            rdata_valid <= {RD_EN};")',
+  'L.append(f"            rdata_valid <= {RD_QUAL};")',
   'L.append(f"            rdata_valid <= 1\'b1;")'),
 
  ("async reset becomes synchronous",
-  'f"    always @(posedge {CLK} or negedge {RSTN}) begin"',
-  'f"    always @(posedge {CLK}) begin"'),
+  '''L.append("    // RW Register Storage")
+        L.append("    // =====================================================")
+        L.append(f"    always @(posedge {CLK} or negedge {RSTN}) begin")''',
+  '''L.append("    // RW Register Storage")
+        L.append("    // =====================================================")
+        L.append(f"    always @(posedge {CLK}) begin")'''),
+
+ # --- held-strobe qualification (edge mode) ---------------------------
+ ("W1C: clear level-qualified (held ack eats events)",
+  'f"(({WR_QUAL} && ({ADDR} == {addr_lit})) ? "',
+  'f"(({WR_EN} && ({ADDR} == {addr_lit})) ? "'),
+
+ ("RWE: bus write level-qualified",
+  'f"        else if ({WR_QUAL} && "',
+  'f"        else if ({WR_EN} && "'),
+
+ ("sync read: rdata_valid follows rd_en level",
+  'L.append(f"            rdata_valid <= {RD_QUAL};")',
+  'L.append(f"            rdata_valid <= {RD_EN};")'),
+
+ # --- RWE enable polarity ----------------------------------------------
+ ("RWE: hardware enable active-low",
+  '''L.append(
+                        f"        else if ({hw_we})"
+                    )''',
+  '''L.append(
+                        f"        else if (!{hw_we})"
+                    )'''),
+
+ # --- C header ---------------------------------------------------------
+ ("C header: mask loses its U suffix",
+  "0x{mask:0{(data_width+3)//4}X}U",
+  "0x{mask:0{(data_width+3)//4}X}"),
+
+ # --- serial interfaces (fourth element: file to mutate) ---------------
+ ("I2C: START/STOP taken without confirmation",
+  '''wire i2c_start  = cond_ok &  cond_start;
+wire i2c_stop   = cond_ok & ~cond_start;''',
+  '''wire i2c_start  = cand_start;
+wire i2c_stop   = cand_stop;''',
+  'if/i2c_slave.v'),
 ]
 
 
@@ -139,6 +179,7 @@ def which_caught(workdir):
                           ('regs_8s_level', 'gen:level'),
                           ('indep', 'INDEP'),
                           ('indep-apb', 'INDEP-APB'),
+                          ('serial', 'serial'),
                           ('errors', 'errors')):
         p = subprocess.run(['make', target], cwd=workdir + '/test',
                            capture_output=True, text=True, env=env, timeout=600)
@@ -151,13 +192,15 @@ def main():
     if not os.path.isfile(os.path.join(SRC, 'reg_gen.py')):
         sys.exit(f"error: no reg_gen.py found in {SRC}")
     results = []
-    for name, old, new in MUTANTS:
+    for mutant in MUTANTS:
+        name, old, new = mutant[:3]
+        target = mutant[3] if len(mutant) > 3 else 'reg_gen.py'
         if new is None:
             continue
         tmp = tempfile.mkdtemp()
         wd = os.path.join(tmp, 'w')
-        shutil.copytree(SRC, wd)
-        path = os.path.join(wd, 'reg_gen.py')
+        shutil.copytree(SRC, wd, ignore=shutil.ignore_patterns('.git'))
+        path = os.path.join(wd, target)
         s = open(path).read()
         if s.count(old) < 1:
             results.append((name, None, 'MUTATION DID NOT APPLY'))

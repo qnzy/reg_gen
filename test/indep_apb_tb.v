@@ -16,6 +16,9 @@ module indep_apb_tb;
     wire        st_rdp;
     reg  [7:0]  st_val;
     wire [7:0]  cfg;
+    wire [7:0]  hwv;
+    reg  [7:0]  hwv_i = 8'h00;
+    reg         hwv_we = 1'b0;
 
     integer errors = 0;
     integer go_cnt = 0, rdp_cnt = 0;
@@ -27,7 +30,8 @@ module indep_apb_tb;
         .irq_flags_o(flg), .irq_flags_set_i(flg_set),
         .cmd_go_p_o(cmd_go),
         .st_val_i(st_val), .st_rd_pulse_o(st_rdp),
-        .cfg_val_o(cfg)
+        .cfg_val_o(cfg),
+        .hw_val_o(hwv), .hw_val_i(hwv_i), .hw_val_we_i(hwv_we)
     );
 
     always #5 PCLK = ~PCLK;
@@ -168,6 +172,11 @@ module indep_apb_tb;
 
         apb_wr(8'h00, 8'h02);       // flags are bits [3:0]
         chk(flg, 4'b0100, "APB write-1 clears one flag");
+
+        // ------------- RWE over APB ----------------------------------
+        // hardware write enable is active-high; idle at 0 the bus owns it
+        apb_wr(8'h04, 8'h66);
+        chk(hwv, 8'h66, "APB write to RWE with we_i = 0");
 
         chk(PREADY,  1'b1, "PREADY tied high");
         chk(PSLVERR, 1'b0, "PSLVERR tied low");

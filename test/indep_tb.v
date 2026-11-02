@@ -14,6 +14,9 @@ module indep_tb;
     wire       st_rdp;
     reg  [7:0] st_val;
     wire [7:0] cfg;
+    wire [7:0] hwv;
+    reg  [7:0] hwv_i;
+    reg        hwv_we;
 
     integer errors = 0;
     integer go_cnt = 0, rdp_cnt = 0;
@@ -24,7 +27,8 @@ module indep_tb;
         .irq_flags_o(flg), .irq_flags_set_i(flg_set),
         .cmd_go_p_o(cmd_go),
         .st_val_i(st_val), .st_rd_pulse_o(st_rdp),
-        .cfg_val_o(cfg)
+        .cfg_val_o(cfg),
+        .hw_val_o(hwv), .hw_val_i(hwv_i), .hw_val_we_i(hwv_we)
     );
 
     always #5 clk = ~clk;
@@ -66,6 +70,7 @@ module indep_tb;
 
     initial begin
         flg_set = 4'h0; st_val = 8'h00;
+        hwv_i = 8'h00; hwv_we = 1'b0;
         #23 rst_n = 1'b1;
         @(posedge clk); #1;
 
@@ -170,6 +175,75 @@ module indep_tb;
         st_val = 8'hA5; #1;
         rd(8'h02);
         chk(rdata, 8'hA5, "POR register still returns read data");
+
+        // ---------------- RWE: polarity and priority -----------------
+        $display("--- RWE semantics ---");
+
+        chk(hwv, 8'h3C, "RWE field holds its declared reset value");
+
+        // hardware write enable is active-high: with it tied/idle at 0
+        // the bus owns the field
+        wr(8'h04, 8'h11);
+        chk(hwv, 8'h11, "RWE bus write takes effect with we_i = 0");
+
+        // hardware write
+        @(posedge clk); #1;
+        hwv_i = 8'h77; hwv_we = 1'b1;
+        @(posedge clk); #1;
+        hwv_we = 1'b0;
+        chk(hwv, 8'h77, "RWE hardware write with we_i = 1");
+
+        // concurrent bus + hardware write: hardware wins
+        @(posedge clk); #1;
+        addr = 8'h04; wdata = 8'h99; wr_en = 1'b1;
+        hwv_i = 8'h22; hwv_we = 1'b1;
+        @(posedge clk); #1;
+        wr_en = 1'b0; hwv_we = 1'b0;
+        chk(hwv, 8'h22, "concurrent bus + hw write -> hw wins");
+
+        // ---------------- held strobe: one write per transaction -----
+        $display("--- held write strobe ---");
+
+        // W1C: flags [1:0] pending, software acks exactly those two with
+        // a write strobe held for 3 cycles.  A new bit-0 event arrives
+        // after the first edge of the hold.  The ack happened before the
+        // event existed, so the event must survive.
+        flg_set = 4'b0011;
+        @(posedge clk); #1;
+        flg_set = 4'b0000;
+        @(posedge clk); #1;
+        addr = 8'h00; wdata = 8'h03; wr_en = 1'b1;
+        @(posedge clk); #1;          // edge 1: ack applied
+        flg_set = 4'b0001;           // new event, one cycle
+        @(posedge clk); #1;          // edge 2
+        flg_set = 4'b0000;
+        @(posedge clk); #1;          // edge 3
+        wr_en = 1'b0;
+        chk(flg, 4'b0001, "held W1C ack: bit1 acked, new bit0 event kept");
+        wr(8'h00, 8'h0F);
+        chk(flg, 4'b0000, "flags clear after explicit ack");
+
+        // RWE: bus write held for 3 cycles, hardware write after the
+        // first edge.  The hardware value is the most recent update and
+        // must not be overwritten by a repeat of the same bus write.
+        @(posedge clk); #1;
+        addr = 8'h04; wdata = 8'h55; wr_en = 1'b1;
+        @(posedge clk); #1;          // edge 1: bus write
+        hwv_i = 8'hC3; hwv_we = 1'b1;
+        @(posedge clk); #1;          // edge 2: hw write
+        hwv_we = 1'b0;
+        @(posedge clk); #1;          // edge 3
+        wr_en = 1'b0;
+        chk(hwv, 8'hC3, "held bus write does not clobber later hw write");
+
+        // RW is idempotent under a held strobe and stays level-qualified
+        wr(8'h03, 8'hA5);
+        @(posedge clk); #1;
+        addr = 8'h03; wdata = 8'h3C; wr_en = 1'b1;
+        repeat (3) @(posedge clk);
+        #1; wr_en = 1'b0;
+        chk(cfg, 8'h3C, "held RW write lands");
+        wr(8'h03, 8'hA5);
 
         // ---------------- reset behaviour ----------------------------
         $display("--- reset ---");
