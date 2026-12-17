@@ -14,17 +14,16 @@
 //   sda_oe=0 → pad released        (transmitting 1 / NACK / idle)
 //   sda_out is wired to 0; OE alone controls the line.
 //
-// Timing: sys_clk >= 8 * scl REQUIRED; >= 10 * scl recommended.
-//         Also tHD;STA > (HOLD_CYC + 1) sys_clk periods (see below).
-//
-//   All I2C inputs are 2-FF synchronised.  Driving SDA in response to an
-//   SCL edge costs 2 cycles (synchroniser) + 1 (edge detect) + 1 (sda_oe
-//   register) ~= 4 sys_clk, and that must fit inside the SCL low phase
-//   so the level is valid before the master samples on the rising edge.
-//   The low phase is half an SCL period, hence SCL period >= 8 sys_clk.
-//   Below this the slave misses its ACK slot and the transaction fails
-//   at the device-address byte -- a loud failure, unlike the SPI case.
-//   Verified by simulation over a phase sweep in test/i2c_if_tb.v.
+// Timing (T = longest sys_clk period, measured at slave inputs):
+//   SCL high >= 3T. After a detected master ACK at N, advance the
+//   address at N+1 and latch data at N+2. A detected falling edge
+//   before N+3 can send the previous byte's MSB.
+//   Budget SCL low >= 4T and check SDA valid time separately. Allow
+//   up to 3T from SCL falling to the output register update, plus
+//   pad delay, bus rise/fall time, skew and receiver setup.
+//   Allow margin for jitter and sampling uncertainty on both phases.
+//   Frequency ratio alone cannot guarantee either pulse width.
+//   START hold and SDA skew requirements below apply independently.
 //
 // START/STOP detection (parameter HOLD_CYC, T = sys_clk period):
 //   An SDA edge while SCL reads high only counts as START/STOP once SCL
@@ -44,11 +43,11 @@
 //   Example, Fast-mode with the full 300 ns: T = 100 ns (10 MHz) gives
 //   HOLD_CYC = 3 and needs tHD;STA > 400 ns -- fine.
 //
-//   The default (1) needs tHD;STA > 2 T.  At the recommended >= 10x that
+//   The default (1) needs tHD;STA > 2 T.  At >= 10x that
 //   holds for any spec-compliant master (Fast-mode: 2 x 250 ns < 0.6 us).
 //   At exactly 8x Fast-mode (T = 312 ns) it does not hold against a
-//   master running tHD;STA at its 0.6 us minimum, and no HOLD_CYC >= 1
-//   bridges 300 ns there either -- run sys_clk faster.
+//   master running tHD;STA at its 0.6 us minimum, and the minimum SCL high
+//   time also falls short of 3T. Run sys_clk faster.
 //   Limits verified over all sys_clk phases by 'make i2c-sweep'.
 //
 // Register interface (reg_gen simple combinatorial):

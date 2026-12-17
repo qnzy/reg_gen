@@ -7,9 +7,11 @@ module i2c_if_tb;
     parameter  SYS_HALF = 5;      // 100 MHz sys_clk
     parameter  Q        = 50;     // quarter SCL period
     parameter  PHASE    = 0;      // scl-vs-sys_clk phase offset (ns)
+    parameter  SCL_HIGH = 2*Q;
+    parameter  SCL_LOW  = 2*Q;
     // Master SDA hold after SCL falls (ns).  UM10204 allows 0 for the
     // transmitter; the receiver must bridge the SCL fall itself.
-    parameter  HOLD     = Q;
+    parameter  HOLD     = SCL_LOW/2;
     // START hold: SDA fall to SCL fall (ns)
     parameter  THD_STA  = 2*Q;
     // Extra delay on SCL as seen by the slave only (ns): models a slower
@@ -85,7 +87,7 @@ module i2c_if_tb;
     task i2c_stop;
         begin
             scl_m = 1'b0;    #(HOLD);
-            sda_m_oe = 1'b1; #(2*Q - HOLD);
+            sda_m_oe = 1'b1; #(SCL_LOW - HOLD);
             scl_m = 1'b1;                  #(2*Q);
             sda_m_oe = 1'b0;               #(4*Q);   // SDA rises, SCL high
         end
@@ -99,15 +101,15 @@ module i2c_if_tb;
         begin
             for (i = 7; i >= 0; i = i - 1) begin
                 scl_m = 1'b0;      #(HOLD);
-                sda_m_oe = ~d[i];  #(2*Q - HOLD);   // drive bit while SCL low
-                scl_m = 1'b1;      #(2*Q);
+                sda_m_oe = ~d[i];  #(SCL_LOW - HOLD);   // drive bit while SCL low
+                scl_m = 1'b1;      #(SCL_HIGH);
             end
             // ACK slot: master releases, slave drives
             scl_m = 1'b0;     #(HOLD);
-            sda_m_oe = 1'b0;  #(2*Q - HOLD);
-            scl_m = 1'b1;                  #Q;
+            sda_m_oe = 1'b0;  #(SCL_LOW - HOLD);
+            scl_m = 1'b1;                  #(SCL_HIGH/2);
             ack = sda;
-            #Q;
+            #(SCL_HIGH - SCL_HIGH/2);
             scl_m = 1'b0;                  #Q;
         end
     endtask
@@ -120,16 +122,16 @@ module i2c_if_tb;
         begin
             sda_m_oe = 1'b0;
             for (i = 7; i >= 0; i = i - 1) begin
-                scl_m = 1'b0;  #(2*Q);
-                scl_m = 1'b1;  #Q;
+                scl_m = 1'b0;  #(SCL_LOW);
+                scl_m = 1'b1;  #(SCL_HIGH/2);
                 d[i]  = sda;              // sample while SCL high
-                #Q;
+                #(SCL_HIGH - SCL_HIGH/2);
             end
             scl_m = 1'b0;  #(HOLD);
-            sda_m_oe = send_ack;  #(2*Q - HOLD);     // ACK = pull low
-            scl_m = 1'b1;  #(2*Q);
+            sda_m_oe = send_ack;  #(SCL_LOW - HOLD);     // ACK = pull low
+            scl_m = 1'b1;  #(SCL_HIGH);
             scl_m = 1'b0;  #(HOLD);
-            sda_m_oe = 1'b0;  #(2*Q - HOLD);
+            sda_m_oe = 1'b0;  #(SCL_LOW - HOLD);
         end
     endtask
 
@@ -141,6 +143,7 @@ module i2c_if_tb;
         #100 rst_n = 1'b1;
         #200;
         #PHASE;
+        #0.25;  // avoid stimulus racing sys_clk on whole-ns phase steps
 
         // ---------------- write burst --------------------------------
         $display("--- I2C write burst ---");
@@ -148,12 +151,12 @@ module i2c_if_tb;
         i2c_wr_byte({DEV, 1'b0}, ack);  chk(ack, 1'b0, "device address ACKed");
         i2c_wr_byte(8'h00, ack);        chk(ack, 1'b0, "register address ACKed");
         i2c_wr_byte(8'h44, ack);        chk(ack, 1'b0, "data byte 0 ACKed");
-        i2c_wr_byte(8'h55, ack);
+        i2c_wr_byte(8'hD5, ack);
         i2c_wr_byte(8'h66, ack);
         i2c_stop;
 
         chk(r0, 8'h44, "burst write byte 0 -> r0");
-        chk(r1, 8'h55, "burst write byte 1 -> r1 (auto-increment)");
+        chk(r1, 8'hD5, "burst write byte 1 -> r1 (auto-increment)");
         chk(r2, 8'h66, "burst write byte 2 -> r2");
         chk(r3, 8'h00, "r3 untouched");
 
@@ -171,7 +174,7 @@ module i2c_if_tb;
         i2c_start;                      // repeated START
         i2c_wr_byte({DEV, 1'b1}, ack);  chk(ack, 1'b0, "read address ACKed");
         i2c_rd_byte(d, 1'b1);           chk(d, 8'h44, "read byte 0 = r0");
-        i2c_rd_byte(d, 1'b1);           chk(d, 8'h55, "read byte 1 = r1");
+        i2c_rd_byte(d, 1'b1);           chk(d, 8'hD5, "read byte 1 = r1");
         i2c_rd_byte(d, 1'b0);           chk(d, 8'h66, "read byte 2 = r2 (NACK)");
         i2c_stop;
 

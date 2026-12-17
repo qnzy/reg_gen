@@ -671,6 +671,10 @@ Two targets exist to cover that gap:
   matching, and pad-enable gating. The I2C model is also run with zero
   SDA hold and the slave seeing SCL late, and with a minimum-length
   START hold, to exercise the START/STOP confirmation window.
+- `make serial-sweep` checks both slaves with independently varied high
+  and low times, including the table boundaries, over ten phase offsets.
+  Burst data alternates MSBs. The SPI tests also check reset under CS,
+  read side effects and recovery on the first new frame.
 - `make i2c-sweep` (not part of `make test`) sweeps the I2C slave's
   `HOLD_CYC` against skew, tHD;STA and clock ratio over every sys_clk
   phase and asserts the limits documented in `if/i2c_slave.v`.
@@ -713,6 +717,7 @@ make indep-apb  # hand-written semantic checks (APB)
 make serial     # SPI/I2C interface integration checks
 make errors     # CSV validation checks only
 make lint       # Yosys + C99 header checks (needs yosys, gcc)
+make serial-sweep  # SPI and I2C asymmetric pulse widths
 make i2c-sweep  # I2C timing characterisation (not part of 'make test')
 make mutate     # mutation testing (slow, not part of 'make test')
 make clean      # remove generated files
@@ -766,20 +771,42 @@ do, and where the verification stops.
 - There are no randomised or constrained-random tests, no formal
   properties, and no APB protocol-compliance assertions. Coverage
   outside the parameter combinations in `test/` is unmeasured.
-- The serial interfaces impose clock-ratio requirements that are
-  verified only by simulation over a phase sweep: `sys_clk >= 6 * sclk`
-  for SPI and `>= 8 * scl` for I2C. Below those ratios SPI silently
-  corrupts read data while writes continue to work; I2C fails outright
-  at the device-address ACK. Leave margin.
-- The I2C slave's START/STOP confirmation window (`HOLD_CYC`, default 1)
-  tolerates SDA changing up to `HOLD_CYC` sys_clk periods before the
-  slave sees SCL fall, and requires the master's tHD;STA to exceed
-  `HOLD_CYC + 1` periods. UM10204 asks receivers to bridge 300 ns, so
-  choose `HOLD_CYC >= ceil(300 ns * f_sys)` within that bound. At exactly
-  8x Fast-mode no value satisfies both against a master running tHD;STA
-  at its 0.6 µs minimum; see the header of `if/i2c_slave.v`. These
-  limits come from simulation (`make i2c-sweep`), not from analysis of
-  real pad behaviour.
+- The serial timing tests use ideal digital pads. See the pulse-width
+  requirements below when integrating either slave.
+
+### Serial interface timing
+
+Use the **longest** system clock period T, including oscillator tolerance.
+Check high and low times independently at the slave inputs. A frequency
+ratio alone cannot guarantee either pulse width.
+
+| Interface | High time | Low time |
+|---|---:|---:|
+| SPI mode 0 | ≥ 3T | ≥ 3T plus MISO output delay, flight time and master setup |
+| I2C | ≥ 3T | Budget ≥ 4T and check SDA timing separately |
+
+These are RTL timing budgets. Allow additional margin for jitter, input
+skew, synchronizer uncertainty and pad delays. For SPI, start with at
+least 4T per phase. In both slaves, a short high pulse can launch the
+previous byte's MSB on a burst read. With I2C at 400 kHz and 600 ns
+minimum high time, 4 MHz gives only 2.4T. At 10 MHz the same pulse
+gives 6T. Slowing the bus helps only if the short phase gets longer.
+
+**SPI reset and framing.** Hold CS high for at least 2T after reset
+release and between frames. Assert CS at least T before the first rising
+edge and keep it low through the last falling edge. Provide MOSI setup
+and hold around rising edges accounting for input path skew. Reset
+aborts the transfer. The slave ignores clocks until it samples CS high,
+then accepts the next frame. MISO output enable follows raw CS and reset.
+With CS held low after reset release, the pad drives zero until deselection.
+
+**I2C.** Allow up to 3T from SCL falling to the SDA output register
+update. Include pad and bus delays when checking data and ACK valid
+deadlines and receiver setup. The START/STOP confirmation window still
+requires START hold greater than (HOLD_CYC + 1)T. Choose HOLD_CYC to
+cover the expected SDA lead over SCL falling. For a 300 ns window at
+10 MHz, set HOLD_CYC to 3 and allow more than 400 ns START hold.
+See `if/i2c_slave.v` for details.
 
 The generated RTL is short, flat and readable by design. Reviewing the
 output for a new register map is cheap and is the recommended safety
@@ -803,6 +830,7 @@ test/
     i2c_if_tb.v         # I2C master BFM + integration checks
     run_errors.sh       # CSV validation checks
     lint.sh             # Yosys + C99 header checks ('make lint')
+    serial_sweep.py     # SPI and I2C pulse-width checks
     i2c_sweep.py        # I2C timing characterisation ('make i2c-sweep')
     mutate.py           # mutation testing harness
 if/

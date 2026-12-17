@@ -167,6 +167,11 @@ lint:
 	@echo "==== lint ===="
 	@bash ./lint.sh
 
+.PHONY: serial-sweep
+serial-sweep: if_regs.csv spi_if_tb.v i2c_if_tb.v serial_sweep.py
+	$(GEN) if_regs.csv regs_if --addr-width 7
+	python3 ./serial_sweep.py
+
 # --- I2C timing characterisation (not part of 'make test') -----------
 # Sweeps HOLD_CYC against SDA/SCL skew, tHD;STA and the sys_clk/SCL
 # ratio over every sys_clk phase, and asserts the limits documented in

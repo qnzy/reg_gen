@@ -8,6 +8,9 @@ module spi_if_tb;
     parameter  SCK_HALF = 50;     // sclk half-period
     parameter  PHASE    = 0;      // sclk-vs-sys_clk phase offset (ns)
 
+    parameter SCK_HIGH = SCK_HALF;
+    parameter SCK_LOW  = SCK_HALF;
+
     reg sys_clk = 0, rst_n = 0;
     always #SYS_HALF sys_clk = ~sys_clk;
 
@@ -65,10 +68,10 @@ module spi_if_tb;
             for (i = 7; i >= 0; i = i - 1) begin
                 sclk = 1'b0;
                 mosi = d[i];
-                #SCK_HALF;
+                #SCK_LOW;
                 q[i] = miso;
                 sclk = 1'b1;
-                #SCK_HALF;
+                #SCK_HIGH;
             end
             sclk = 1'b0;
         end
@@ -87,18 +90,19 @@ module spi_if_tb;
         #100 rst_n = 1'b1;
         #100;
         #PHASE;
+        #0.25;  // avoid stimulus racing sys_clk on whole-ns phase steps
 
         // ---------------- write burst --------------------------------
         $display("--- SPI write burst ---");
         spi_open;
         spi_byte(8'h80, resp);       // write, addr 0
         spi_byte(8'h11, resp);
-        spi_byte(8'h22, resp);
+        spi_byte(8'hA2, resp);
         spi_byte(8'h33, resp);
         spi_close;
 
         chk(r0, 8'h11, "burst write byte 0 -> r0");
-        chk(r1, 8'h22, "burst write byte 1 -> r1 (auto-increment)");
+        chk(r1, 8'hA2, "burst write byte 1 -> r1 (auto-increment)");
         chk(r2, 8'h33, "burst write byte 2 -> r2");
         chk(r3, 8'h00, "r3 untouched");
 
@@ -120,7 +124,7 @@ module spi_if_tb;
 
         chk(got[0], 8'h00, "header response byte is 0x00");
         chk(got[1], 8'h11, "read byte 1 = r0");
-        chk(got[2], 8'h22, "read byte 2 = r1");
+        chk(got[2], 8'hA2, "read byte 2 = r1");
         chk(got[3], 8'h33, "read byte 3 = r2");
 
         // ---------------- read of an RO register ---------------------
@@ -160,6 +164,34 @@ module spi_if_tb;
         spi_close;
         chk(got[0], 8'hE7, "2-byte read crosses into evt");
         chk(evt_cnt, 1, "2-byte read from r3 -> exactly 1 POR pulse");
+
+        // A reset during a read must not turn dummy bytes into writes.
+        spi_open;
+        spi_byte(8'h00, resp);
+        #1 rst_n = 0;
+        #(8*SYS_HALF) rst_n = 1;
+        #(8*SYS_HALF);
+        spi_byte(8'h81, resp);
+        spi_byte(8'hA5, resp);
+        spi_close;
+        chk(r1, 0, "ignore false write header after reset under CS");
+
+        // A second interrupted frame would otherwise trigger a read pulse.
+        evt_cnt = 0;
+        spi_open;
+        spi_byte(8'h80, resp);
+        #1 rst_n = 0;
+        #(8*SYS_HALF) rst_n = 1;
+        spi_byte(8'h04, resp);
+        spi_byte(8'h00, resp);
+        spi_close;
+        chk(resp, 0, "MISO stays zero for aborted frame");
+        chk(evt_cnt, 0, "no read side effects after reset under CS");
+        spi_open;
+        spi_byte(8'h81, resp);
+        spi_byte(8'hA5, resp);
+        spi_close;
+        chk(r1, 8'hA5, "first fresh frame works after reset");
 
         // ---------------- miso_oe ------------------------------------
         $display("--- miso_oe gating ---");

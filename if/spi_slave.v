@@ -22,19 +22,19 @@
 // Frame format is fixed: 1 RW bit + 7 address bits + 8 data bits per byte.
 // These are protocol constants; parameterising them would break the framing.
 //
-// Timing:
-//   sys_clk >= 6 * sclk REQUIRED; >= 8 * sclk recommended.
-//
-//   SPI inputs are synchronised with 2-FF chains, so a byte boundary
-//   takes 2 cycles (synchroniser) + 1 (edge detect) + 1 (address
-//   increment) + 1 (shift_out load) to propagate.  The next MISO bit is
-//   driven half an sclk period later, so the half period must cover
-//   that chain.  Below 6x the read path silently returns data shifted
-//   by one bit position; writes still work, so a write-only bring-up
-//   will not reveal it.  At exactly 5x the result depends on the
-//   sclk/sys_clk phase relationship -- it passes for some offsets and
-//   fails for others.  Verified by simulation over a phase sweep in
-//   test/spi_if_tb.v.
+// Timing (T = longest sys_clk period, mode 0):
+//   SCLK high >= 3T for burst prefetch. After the detected last rising
+//   edge, increment at N+1, load at N+2 and launch at N+3 or later.
+//   SCLK low >= 3T plus MISO clock-to-pad, board delay and master setup.
+//   Allow for input skew, jitter and sampling uncertainty on both phases.
+//   Start with >= 4T per phase and check actual pad timing.
+//   Keep CS high for >= 2T after reset release and between frames.
+//   Assert CS >= T before the first rising edge and hold through the
+//   final falling edge. Keep MOSI stable around rising edges, allowing
+//   for relative input delays. See README for integration assumptions.
+//   Reset aborts a frame. No sampling resumes until CS is seen high.
+//   Raw pad OE still follows CS and rst_n, with MISO data zero while
+//   waiting for deselection.
 //
 // Register interface (reg_gen simple combinatorial):
 //   addr  [6:0]  — combinatorial from addr_reg; stable when wr_en pulses
@@ -78,7 +78,7 @@ always @(posedge sys_clk or negedge rst_n) begin
     if (!rst_n) begin
         sclk_sync <= 2'b00;
         mosi_sync <= 2'b00;
-        csn_sync  <= 2'b11;
+        csn_sync  <= 2'b00;  // reset must not fabricate a deselection
     end else begin
         sclk_sync <= {sclk_sync[0], sclk};
         mosi_sync <= {mosi_sync[0], mosi};
@@ -89,6 +89,14 @@ end
 wire sclk_s = sclk_sync[1];
 wire mosi_s = mosi_sync[1];
 wire csn_s  = csn_sync[1];
+
+// Require a real, synchronised idle sample before accepting a frame.
+// In particular, ignore SCLK and MOSI if reset ends with CS still low.
+reg armed;
+always @(posedge sys_clk or negedge rst_n) begin
+    if (!rst_n)     armed <= 1'b0;
+    else if (csn_s) armed <= 1'b1;
+end
 
 reg sclk_prev, csn_prev;
 always @(posedge sys_clk or negedge rst_n) begin
@@ -184,7 +192,7 @@ always @(posedge sys_clk or negedge rst_n) begin
         end
 
         // ---- Rising SCLK: sample MOSI ----
-        if (!csn_s && sclk_rise) begin
+        if (armed && !csn_s && sclk_rise) begin
             shift_in <= {shift_in[6:0], mosi_s};
 
             // First bit of a data byte in a read frame: this byte is
@@ -230,7 +238,7 @@ always @(posedge sys_clk or negedge rst_n) begin
         end
 
         // ---- Falling SCLK: drive MISO ----
-        if (!csn_s && sclk_fall) begin
+        if (armed && !csn_s && sclk_fall) begin
             if (!hdr_done || rw_reg) begin
                 miso <= 1'b0;
             end else begin
