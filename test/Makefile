@@ -2,6 +2,8 @@
 # reg_gen.py test suite
 # Run:  make test        -- run all configurations
 #       make lint        -- yosys + C99 header checks (needs yosys, gcc)
+#       make serial-sweep -- serial slaves at the documented pulse widths
+#                           and with late SDA, ten phases each (in 'test')
 #       make i2c-sweep   -- I2C timing characterisation (slow)
 #       make clean       -- remove generated files
 #       make waves-XXX   -- open waveform for config XXX
@@ -23,9 +25,9 @@ CONFIGS = \
 	regs_16a_apb_stride \
 	regs_8s_level
 
-.PHONY: test clean errors lint indep indep-apb serial i2c-sweep mutate $(CONFIGS)
+.PHONY: test clean errors lint indep indep-apb serial serial-sweep i2c-sweep mutate $(CONFIGS)
 
-test: $(CONFIGS) indep indep-apb serial errors
+test: $(CONFIGS) indep indep-apb serial serial-sweep errors
 	@echo ""
 	@echo "========================================"
 	@echo " All configurations passed."
@@ -153,6 +155,10 @@ serial: if_regs.csv spi_if_tb.v i2c_if_tb.v
 	$(IV) -P i2c_if_tb.THD_STA=41 -P i2c_if_tb.PHASE=7 -o i2c_if_thd.sim ../if/i2c_slave.v regs_if.v i2c_if_tb.v
 	$(VVP) i2c_if_thd.sim > i2c_if_thd.log
 	@grep -q "PASS" i2c_if_thd.log && echo "PASS: I2C minimum tHD;STA checks passed."
+	@echo "---- I2C: late SDA, data change 4 ns before SCL rises (T = 10 ns) ----"
+	$(IV) -P i2c_if_tb.SETUP=4 -o i2c_if_setup.sim ../if/i2c_slave.v regs_if.v i2c_if_tb.v
+	$(VVP) i2c_if_setup.sim > i2c_if_setup.log
+	@grep -q "PASS" i2c_if_setup.log && echo "PASS: I2C late-SDA (setup-side) checks passed."
 
 # --- CSV validation: every case below must be rejected ----------------
 errors:
@@ -167,7 +173,9 @@ lint:
 	@echo "==== lint ===="
 	@bash ./lint.sh
 
-.PHONY: serial-sweep
+# --- serial slaves at the documented minimum pulse widths --------------
+# Asymmetric SCLK/SCL high and low times at the README table boundaries,
+# plus the I2C late-SDA case, over ten sys_clk phases.  Part of 'test'.
 serial-sweep: if_regs.csv spi_if_tb.v i2c_if_tb.v serial_sweep.py
 	$(GEN) if_regs.csv regs_if --addr-width 7
 	python3 ./serial_sweep.py

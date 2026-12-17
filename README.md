@@ -47,7 +47,7 @@ python reg_gen.py <csv_file> <module_name> [options]
 | `--base-addr ADDR`   | 0x00             | Base address (hex or decimal)               |
 | `--addr-width W`     | 8                | Address bus width in bits (1–32)            |
 | `--addr-stride N`    | data_width / 8   | Address stride in bytes                     |
-| `--pulse-mode MODE`  | `edge`           | Strobe qualification for POW1, POR, W1C, RWE and the sync read: `edge` or `level` |
+| `--pulse-mode MODE`  | `edge`           | Strobe qualification for all bus writes, POR and synchronous reads: `edge` or `level` |
 | `--output FILE`      | `<module>.v`     | Verilog output file                         |
 | `--c-header [FILE]`  | off / `<mod>.h`  | Generate C header with defines              |
 | `--vh-include [FILE]`| off / `<mod>.vh` | Generate Verilog include with localparams   |
@@ -270,6 +270,15 @@ port name is always `<reg>_rd_pulse_o`.  Maximum one POR per register.
 Port:    output reg  <reg>_rd_pulse_o
 ```
 
+The pulse is registered: it is high in the cycle after the read
+strobe, and logic driven by it acts one cycle later still. Read data is
+captured before that (with the SPI slave, about one SCLK period before,
+see [POR and the serial slaves](#por-and-the-serial-slaves)). POR suits
+side effects on state that cannot change in between, such as advancing
+a FIFO that nothing else pops. For event flags, prefer W1C: a
+clear-on-read built on the POR pulse loses an event that arrives
+between capture and clear.
+
 
 ### Software access patterns
 
@@ -424,13 +433,23 @@ In edge mode the following use `wr_stb` / `rd_stb`:
 
 | Update | Why it is edge-qualified |
 | ------ | ------------------------ |
+| RW bus write | sample address and data once, even if they change during the hold |
 | POW1 pulse | one pulse per transaction |
 | W1C clear | a repeated clear would erase an event set after the first edge |
 | RWE bus write | a repeated bus write would overwrite a later hardware write |
 | POR pulse | one pulse per transaction |
 | `--sync` read capture, `rdata_valid` | one capture and one valid per read |
 
-RW stays level-qualified: rewriting the same value is harmless.
+**Compatibility change.** Earlier versions updated ordinary RW fields on
+every active clock. In default edge mode, all bus writes now sample address
+and data on the first clock with `wr_en` high. Later address and data
+changes are ignored until a clock samples `wr_en` low. Use
+`--pulse-mode level` for a write on every active clock. The choice applies
+to the entire block, including side effects.
+
+Hardware RWE writes and W1C sets remain active independently on every
+clock. Combinational read data still follows the address. Legal APB
+transfers are unchanged because each setup phase drops `PENABLE`.
 
 For a single-cycle strobe the timing is **identical** to the
 level-qualified version: on the first edge at which `wr_en` is high,
@@ -530,6 +549,12 @@ a `U`-suffixed hex constant that does not fit `unsigned int` takes
 `unsigned long` (C99 6.4.4.1), so 32-bit masks are correct on targets
 with a 16-bit `int`.
 
+RO fields have no storage. Their `_RST` define is kept (as 0) so that
+code referring to it still builds, but it carries a
+`/* RO: no reset, reads the input */` comment, and the composite
+register `_RST` covers storage fields only. The `.vh` include and the
+register-map comment in the generated Verilog follow the same rule.
+
 Masks are shifted to position, ready for use in read-modify-write:
 
 ```c
@@ -568,9 +593,12 @@ Tests performed:
   asserts one cycle after `rd_en` and deasserts the cycle after.
 - **RW/RWE write/readback** — writes all-ones and all-zeros to each
   RW/RWE register, reads back and verifies.
-- **RWE hardware write** — drives `_i` and asserts `_we_i`, verifies
-  hardware data takes effect.  Then tests simultaneous bus + hardware
-  write and verifies hardware wins.
+- **RWE hardware write** — bus-writes all-ones to the RW/RWE fields,
+  then drives an alternating pattern (bit 0 clear, so never equal to the
+  bus value) on `_i` with `_we_i` asserted and verifies it takes effect.
+  Then drives 0 against a simultaneous all-ones bus write and verifies
+  hardware wins, and finally returns the RW/RWE fields to 0 so the
+  whole-register checks that follow are exact.
 - **RO passthrough** — drives RO input ports to all-ones and all-zeros,
   reads register and verifies passthrough.
 - **W1C** — hardware set via `_set_i`, software clear via write-1,
@@ -582,7 +610,7 @@ Tests performed:
 - **POR** — reads register, verifies pulse is high for one cycle, then
   auto-clears.
 - **Held strobe** — holds `wr_en`/`rd_en` high for three cycles and
-  counts the resulting POW1/POR pulses and, with `--sync`, the
+  checks RW data changes under a held write. It also counts the resulting POW1/POR pulses and, with `--sync`, the
   `rdata_valid` pulses.  Also holds a W1C acknowledge while a new event
   arrives after the first edge, and holds a bus write to an RWE field
   while hardware writes it after the first edge: in edge mode the event
@@ -620,7 +648,11 @@ The generator validates and reports errors for:
 - Module name that is a Verilog-2005 reserved word
 - Names that collide once folded to upper case for the C header or `.vh`
 - Rows with more fields than the header declares (unquoted comma in a comment)
-- Unbalanced markup tags in the comments column
+- Unbalanced markup tags in the comments column (checked whether or not
+  `--html` is requested)
+
+All outputs are generated in memory and written only once every one of
+them has succeeded, so a rejected CSV leaves no file behind.
 
 
 ## Test suite
@@ -667,14 +699,18 @@ Two targets exist to cover that gap:
 - `make serial` builds `test/spi_if_tb.v` and `test/i2c_if_tb.v`, master
   bus-functional models for `if/spi_slave.v` and `if/i2c_slave.v` driving
   a generated register block. They cover burst read and write with
-  address auto-increment, read side-effect accounting, device-address
-  matching, and pad-enable gating. The I2C model is also run with zero
-  SDA hold and the slave seeing SCL late, and with a minimum-length
-  START hold, to exercise the START/STOP confirmation window.
-- `make serial-sweep` checks both slaves with independently varied high
-  and low times, including the table boundaries, over ten phase offsets.
-  Burst data alternates MSBs. The SPI tests also check reset under CS,
-  read side effects and recovery on the first new frame.
+  address auto-increment, saturation at 0x7F, read side-effect
+  accounting, device-address matching, and pad-enable gating. The SPI
+  model also checks reset under CS, recovery on the first new frame,
+  and a frame aborted in the middle of a byte. The I2C model is also run
+  with zero SDA hold and the slave seeing SCL late, with a
+  minimum-length START hold, and with the master changing SDA only 4 ns
+  (less than one sys_clk period) before SCL rises, to exercise both
+  sides of START/STOP detection.
+- `make serial-sweep` (part of `make test`) checks both slaves with
+  independently varied high and low times, including the table
+  boundaries, and the I2C slave with SDA changing 1, 4 and 9 ns before
+  SCL rises, each over ten phase offsets. Burst data alternates MSBs.
 - `make i2c-sweep` (not part of `make test`) sweeps the I2C slave's
   `HOLD_CYC` against skew, tHD;STA and clock ratio over every sys_clk
   phase and asserts the limits documented in `if/i2c_slave.v`.
@@ -687,10 +723,12 @@ Two targets exist to cover that gap:
   ones — such as a register named `config` — are still accepted.
 
 Coverage is measured by mutation testing. `make mutate` injects
-twenty-one deliberate bugs into a throwaway copy of the generator (or of
-`if/i2c_slave.v`), one at a time, and reports which target catches each.
-All twenty-one are caught. It is not part of `make test` because it
-rebuilds the suite once per mutant. Results worth knowing:
+thirty deliberate bugs into a throwaway copy of the generator (or of
+`if/spi_slave.v` / `if/i2c_slave.v`), one at a time, and reports which
+target catches each. `make mutate` exits
+non-zero if any survives or does not apply. It is not part of
+`make test` because it rebuilds the suite once per mutant. Results
+worth knowing:
 
 - An off-by-one in `assign_addresses` is caught **only** by the
   hand-written testbenches (`indep_tb.v`, `indep_apb_tb.v`, and the
@@ -708,6 +746,12 @@ rebuilds the suite once per mutant. Results worth knowing:
 - Removing the I2C START/STOP confirmation window is caught **only** by
   the zero-hold, skewed-SCL run in `make serial`. With ideal zero-delay
   wiring and a non-zero SDA hold, the unprotected slave passes.
+- Dropping the setup-side check (SCL high in the previous sample) is
+  caught **only** by the late-SDA runs. A master that changes SDA right
+  after SCL falls never exposes it.
+- Address saturation and the bit-counter reset on CS rise are caught
+  only by dedicated cases; ordinary bursts never reach 0x7F and
+  ordinary frames end on a byte boundary.
 
 ```
 cd test
@@ -717,7 +761,7 @@ make indep-apb  # hand-written semantic checks (APB)
 make serial     # SPI/I2C interface integration checks
 make errors     # CSV validation checks only
 make lint       # Yosys + C99 header checks (needs yosys, gcc)
-make serial-sweep  # SPI and I2C asymmetric pulse widths
+make serial-sweep  # SPI/I2C pulse widths and I2C late SDA (in 'make test')
 make i2c-sweep  # I2C timing characterisation (not part of 'make test')
 make mutate     # mutation testing (slow, not part of 'make test')
 make clean      # remove generated files
@@ -806,7 +850,38 @@ deadlines and receiver setup. The START/STOP confirmation window still
 requires START hold greater than (HOLD_CYC + 1)T. Choose HOLD_CYC to
 cover the expected SDA lead over SCL falling. For a 300 ns window at
 10 MHz, set HOLD_CYC to 3 and allow more than 400 ns START hold.
+`HOLD_CYC` below 1 is an elaboration error.
+
+On the setup side, a master may change SDA as little as tSU;DAT before
+SCL rises (250 / 100 / 50 ns in Standard / Fast / Fast-mode Plus), often
+less than T. The slave accepts the SDA change and the SCL rise landing
+in the same sample: an SDA edge only counts towards START/STOP if SCL
+was already high in the previous sample. It cannot accept SDA reaching
+its synchroniser *after* SCL, so tSU;DAT at the slave's pins, after SDA
+rise time and board skew, must stay positive.
 See `if/i2c_slave.v` for details.
+
+### POR and the serial slaves
+
+Both slaves pulse `rd_en` only for bytes the master actually clocks out,
+but neither can make data capture and side effect a single event:
+
+- **I2C** captures `rdata` on the same edge at which the register block
+  sees `rd_en`. `<reg>_rd_pulse_o` follows one cycle later, so external
+  logic acts 1–2 cycles after the capture.
+- **SPI** must present the next byte's MSB on the falling edge right
+  after the previous byte, before it knows whether the master will
+  clock that byte out. It therefore captures `rdata` about one SCLK
+  period *before* `rd_en` fires.
+
+Anything that changes in that window is not sent but still sees the
+side effect. Clear-on-read status built on the POR pulse loses events
+that arrive in the window, and a FIFO popped by it discards an entry
+pushed after an empty head was captured. Two rules keep POR safe with
+either slave: use W1C rather than clear-on-read for event flags, and
+read a pop-on-read FIFO register only after an *earlier* transaction
+(a separate count or status read) has shown the FIFO non-empty — then
+nothing can change the head between capture and pop.
 
 The generated RTL is short, flat and readable by design. Reviewing the
 output for a new register map is cheap and is the recommended safety

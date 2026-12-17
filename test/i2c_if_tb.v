@@ -18,6 +18,12 @@ module i2c_if_tb;
     // SCL fall at the slave's input threshold, the case where a zero-hold
     // SDA change reaches the slave while it still sees SCL high.
     parameter  SKEW     = 0;
+    // Master SDA setup before SCL rises when transmitting (ns).  0 keeps
+    // the default timing (SDA changes HOLD after SCL falls).  A value
+    // below the sys_clk period makes the data change and the SCL rise
+    // land in the same synchronised sample for some phases -- legal per
+    // UM10204 (tSU;DAT down to 50 ns) and must not read as START/STOP.
+    parameter  SETUP    = 0;
     // Slave START/STOP confirmation window (sys_clk cycles)
     parameter  HOLD_CYC = 3;
     localparam DEV      = 7'h20;
@@ -100,8 +106,14 @@ module i2c_if_tb;
         integer i;
         begin
             for (i = 7; i >= 0; i = i - 1) begin
-                scl_m = 1'b0;      #(HOLD);
-                sda_m_oe = ~d[i];  #(SCL_LOW - HOLD);   // drive bit while SCL low
+                if (SETUP > 0) begin
+                    // late data change: SETUP ns before SCL rises
+                    scl_m = 1'b0;      #(SCL_LOW - SETUP);
+                    sda_m_oe = ~d[i];  #(SETUP);
+                end else begin
+                    scl_m = 1'b0;      #(HOLD);
+                    sda_m_oe = ~d[i];  #(SCL_LOW - HOLD);   // drive bit while SCL low
+                end
                 scl_m = 1'b1;      #(SCL_HIGH);
             end
             // ACK slot: master releases, slave drives
@@ -222,6 +234,28 @@ module i2c_if_tb;
         i2c_rd_byte(d, 1'b0);           chk(d, 8'h5C, "2-byte read crosses into evt");
         i2c_stop;
         chk(evt_cnt, 1, "2-byte read from r3 -> exactly 1 POR pulse");
+
+        // ---------------- address saturation at 0x7F -----------------
+        // A burst that runs off the top must stay at 0x7F, not wrap to 0.
+        $display("--- address saturation ---");
+        i2c_start;
+        i2c_wr_byte({DEV, 1'b0}, ack);
+        i2c_wr_byte(8'h7E, ack);
+        i2c_wr_byte(8'hC1, ack);        // -> 0x7E (unmapped)
+        i2c_wr_byte(8'hC2, ack);        // -> 0x7F (unmapped)
+        i2c_wr_byte(8'hC3, ack);        // -> 0x7F again; a wrap would hit r0
+        i2c_stop;
+        chk(r0, 8'h44, "write burst saturates at 0x7F (r0 untouched)");
+
+        i2c_start;
+        i2c_wr_byte({DEV, 1'b0}, ack);
+        i2c_wr_byte(8'h7F, ack);
+        i2c_start;
+        i2c_wr_byte({DEV, 1'b1}, ack);
+        i2c_rd_byte(d, 1'b1);
+        i2c_rd_byte(d, 1'b0);           // a wrap would return r0 here
+        i2c_stop;
+        chk(d, 8'h00, "read burst saturates at 0x7F");
 
         chk(sda_s_oe, 1'b0, "slave releases SDA when idle");
 

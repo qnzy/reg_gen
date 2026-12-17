@@ -25,11 +25,26 @@
 //   Frequency ratio alone cannot guarantee either pulse width.
 //   START hold and SDA skew requirements below apply independently.
 //
+//   Data setup: a master may change SDA as little as tSU;DAT before SCL
+//   rises (UM10204: 250 ns Standard-mode, 100 ns Fast-mode, 50 ns
+//   Fast-mode Plus), which is often less than T.  The slave tolerates the
+//   SDA change and the SCL rise landing in the same sys_clk sample (see
+//   "START/STOP detection").  It does NOT tolerate SDA reaching the slave
+//   after SCL: the bit is then sampled wrong and the late edge can read
+//   as START/STOP.  So tSU;DAT at the slave's pins, after SDA rise time
+//   and board skew, must stay positive.
+//
 // START/STOP detection (parameter HOLD_CYC, T = sys_clk period):
-//   An SDA edge while SCL reads high only counts as START/STOP once SCL
-//   has stayed high for HOLD_CYC further cycles; if SCL falls first, the
-//   edge was a data change racing the SCL fall and is ignored.  This is
-//   the receiver-side hold that UM10204 requires, since a transmitter may
+//   An SDA edge only counts as a START/STOP candidate if SCL read high
+//   both in that sample and in the one before.  An SDA edge seen in the
+//   same sample as the SCL rise is a data change that raced the rising
+//   edge (setup side) and is ignored.  This costs nothing for a compliant
+//   master: tSU;STA and tSU;STO are >= 260 ns even in Fast-mode Plus.
+//
+//   A candidate only counts as START/STOP once SCL has stayed high for
+//   HOLD_CYC further cycles; if SCL falls first, the edge was a data
+//   change racing the SCL fall and is ignored.  This is the
+//   receiver-side hold that UM10204 requires, since a transmitter may
 //   change SDA with zero hold after SCL falls.
 //
 //     - Tolerates SDA changing up to HOLD_CYC * T before the slave sees
@@ -48,13 +63,21 @@
 //   At exactly 8x Fast-mode (T = 312 ns) it does not hold against a
 //   master running tHD;STA at its 0.6 us minimum, and the minimum SCL high
 //   time also falls short of 3T. Run sys_clk faster.
-//   Limits verified over all sys_clk phases by 'make i2c-sweep'.
+//   Limits verified over all sys_clk phases by 'make i2c-sweep'; the
+//   setup-side case by the late-SDA run in 'make serial'.
 //
 // Register interface (reg_gen simple combinatorial):
 //   addr  [6:0]  — combinatorial, valid when wr_en or rd_en asserted
 //   wr_en        — one sys_clk pulse per written byte
-//   rd_en        — one sys_clk pulse per byte read (on first byte and
-//                   on each do_inc cycle for subsequent bytes)
+//   rd_en        — one sys_clk pulse per byte read: after the ACK of the
+//                   device address for the first byte, and one cycle
+//                   after the address increment (do_inc) that follows
+//                   each master ACK for subsequent bytes.  read_latch
+//                   captures rdata on the same edge at which the
+//                   register block sees rd_en, so the byte sent and the
+//                   POR pulse refer to the same register state.  External
+//                   logic driven by <reg>_rd_pulse_o still acts 1-2
+//                   cycles later; see README "POR and the serial slaves".
 //   wdata [7:0]
 //   rdata [7:0]  — combinatorial from register block
 // =============================================================================
@@ -124,7 +147,13 @@ wire scl_fall = ~scl_s &  scl_prev;
 // START: SDA falls while SCL high  (includes repeated START)
 // STOP:  SDA rises while SCL high
 //
-// An SDA edge seen while SCL reads high is only a *candidate*.  The
+// Setup side: SCL must already have read high in the previous sample.
+// Otherwise an SDA data change made shortly before SCL rises (tSU;DAT can
+// be shorter than one sys_clk period) and sampled together with the SCL
+// rise would be taken for START/STOP -- and the confirmation window below
+// would then confirm it, because SCL stays high for the whole high phase.
+//
+// Hold side: an SDA edge seen while SCL reads high is only a *candidate*.  The
 // transmitter may change SDA with zero hold after SCL falls (UM10204
 // tHD;DAT min = 0), and the receiver must bridge the SCL fall itself.
 // If SCL is seen to fall within HOLD_CYC cycles of the SDA edge, the edge
@@ -139,8 +168,18 @@ wire scl_fall = ~scl_s &  scl_prev;
 // ---------------------------------------------------------------------------
 localparam CW = (HOLD_CYC < 2) ? 1 : $clog2(HOLD_CYC);
 
-wire cand_start = ~sda_s &  sda_prev & scl_s;
-wire cand_stop  =  sda_s & ~sda_prev & scl_s;
+// Elaboration-time range check (Verilog-2005 has no $error): an illegal
+// HOLD_CYC instantiates a module that does not exist, which every
+// simulator and synthesis tool reports as an error naming it.
+generate
+    if (HOLD_CYC < 1) begin : g_bad_hold_cyc
+        i2c_slave_HOLD_CYC_must_be_at_least_1 u_param_error ();
+    end
+endgenerate
+
+wire scl_held   = scl_s & scl_prev;   // SCL high in this and the last sample
+wire cand_start = ~sda_s &  sda_prev & scl_held;
+wire cand_stop  =  sda_s & ~sda_prev & scl_held;
 
 reg          cond_pend;   // candidate waiting for confirmation
 reg          cond_start;  // 1 = START candidate, 0 = STOP candidate

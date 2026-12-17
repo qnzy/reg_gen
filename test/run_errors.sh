@@ -12,16 +12,23 @@ fails=0
 HDR='reg_name,field_name,lsb,msb,access,reset'
 HDRC='reg_name,field_name,lsb,msb,access,reset,comments'
 
+# A rejected CSV must also leave no output file behind: a fresh .v next
+# to a non-zero exit would look up to date to make on the next run.
+# $FLAGS lets a case run without --html (default: --html).
 expect_reject() {
     local name="$1"; shift
     printf '%s\n' "$@" > "$TMP/t.csv"
+    rm -f "$TMP"/tst.v "$TMP"/tst.h "$TMP"/tst.html
     local out rc
-    out="$(cd "$TMP" && python3 "$GEN" t.csv tst --html 2>&1)"; rc=$?
+    out="$(cd "$TMP" && python3 "$GEN" t.csv tst ${FLAGS---html --c-header} 2>&1)"; rc=$?
     if [ "$rc" -eq 0 ]; then
         echo "  NOT REJECTED: $name"
         fails=$((fails + 1))
     elif ! printf '%s' "$out" | grep -q '^Error: '; then
         echo "  WRONG FAILURE (not a validation error): $name -- $out"
+        fails=$((fails + 1))
+    elif ls "$TMP"/tst.v "$TMP"/tst.h "$TMP"/tst.html >/dev/null 2>&1; then
+        echo "  PARTIAL OUTPUT LEFT BEHIND: $name"
         fails=$((fails + 1))
     else
         echo "  rejected: $name"
@@ -64,6 +71,9 @@ expect_reject "macro collision via _RST"  "$HDR" 'ctrl,x,0,0,RW,1' 'ctrl_x,y,0,0
 expect_reject "unquoted comma in comment" "$HDRC" 'r,a,0,0,RW,0,3-bit mode, HW-writable'
 expect_reject "unclosed markup tag"       "$HDRC" 'r,a,0,0,RW,0,"Unclosed <b>bold"'
 expect_reject "stray closing tag"         "$HDRC" 'r,a,0,0,RW,0,"Stray </i> close"'
+# Markup is validated whether or not --html is requested, so adding the
+# flag later cannot break a CSV that previously generated.
+FLAGS="--c-header" expect_reject "unclosed tag without --html" "$HDRC" 'r,a,0,0,RW,0,"Unclosed <b>bold"'
 
 echo "  --- must be accepted ---"
 # Verilog reserved words are fine as register/field names: they are only
@@ -143,6 +153,7 @@ h_check_re "field RST has U suffix"     '_R_F_RST +0x5U$'   yes "$HDR" 'r,f,4,7,
 h_check_re "register RST has U suffix"  '_R_RST +0x50U$'    yes "$HDR" 'r,f,4,7,RW,0x5'
 h_check_re "POS is plain int"           '_R_F_POS +4$'      yes "$HDR" 'r,f,4,7,RW,0x5'
 h_check_re "no unsuffixed hex constant" ' 0x[0-9A-F]+$'     no  "$HDR" 'r,f,4,7,RW,0x5'
+h_check_re "RO RST marked as no reset"  '_R_S_RST +0x0U +/\* RO: no reset' yes "$HDR" 'r,s,0,3,RO,'
 
 if [ "$fails" -ne 0 ]; then
     echo "FAIL: $fails validation case(s) behaved incorrectly."

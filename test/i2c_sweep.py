@@ -24,8 +24,8 @@ def passes(**p):
         args += ["-P", f"i2c_if_tb.{k}={v}"]
     subprocess.run(["iverilog", "-g2005", *args, "-o", "sweep.sim", *SRC],
                    check=True)
-    out = subprocess.run(["vvp", "sweep.sim"], capture_output=True,
-                         text=True).stdout
+    out = subprocess.run(["vvp", "sweep.sim"], stdout=subprocess.PIPE,
+                         universal_newlines=True).stdout   # Python 3.6
     return "PASS:" in out
 
 

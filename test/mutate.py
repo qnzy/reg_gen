@@ -114,6 +114,10 @@ MUTANTS = [
         L.append(f"    always @(posedge {CLK}) begin")'''),
 
  # --- held-strobe qualification (edge mode) ---------------------------
+ ("RW: bypass write strobe qualification",
+  'f"        end else if ({WR_QUAL}) begin"',
+  'f"        end else if ({WR_EN}) begin"'),
+
  ("W1C: clear level-qualified (held ack eats events)",
   'f"(({WR_QUAL} && ({ADDR} == {addr_lit})) ? "',
   'f"(({WR_EN} && ({ADDR} == {addr_lit})) ? "'),
@@ -147,6 +151,49 @@ wire i2c_stop   = cond_ok & ~cond_start;''',
   '''wire i2c_start  = cand_start;
 wire i2c_stop   = cand_stop;''',
   'if/i2c_slave.v'),
+
+ ("I2C: START/STOP candidate without setup-side SCL check",
+  "wire scl_held   = scl_s & scl_prev;",
+  "wire scl_held   = scl_s;",
+  'if/i2c_slave.v'),
+
+ ("I2C: address wraps instead of saturating",
+  "            if (reg_addr != ADDR_MAX)",
+  "            if (1'b1)",
+  'if/i2c_slave.v'),
+
+ ("SPI: no armed gate after reset under CS",
+  "        if (armed && !csn_s && sclk_rise) begin",
+  "        if (!csn_s && sclk_rise) begin",
+  'if/spi_slave.v'),
+
+ ("SPI: CS synchroniser resets to deselected",
+  "        csn_sync  <= 2'b00;  // reset must not fabricate a deselection",
+  "        csn_sync  <= 2'b11;",
+  'if/spi_slave.v'),
+
+ ("SPI: rd_en on the speculative prefetch",
+  "            if (rd_phase) prefetch <= 1'b1;",
+  "            if (rd_phase) begin prefetch <= 1'b1; rd_en <= 1'b1; end",
+  'if/spi_slave.v'),
+
+ ("SPI: CS rise does not reset the bit counter",
+  "            bit_cnt  <= 0;\n            do_inc   <= 1'b0;   // cancel any pending increment",
+  "            do_inc   <= 1'b0;   // cancel any pending increment",
+  'if/spi_slave.v'),
+
+ ("SPI: address wraps instead of saturating",
+  "            if (addr_reg != ADDR_MAX)",
+  "            if (1'b1)",
+  'if/spi_slave.v'),
+
+ ("RWE: hardware write ignored",
+  '''L.append(
+                        f"        else if ({hw_we})"
+                    )''',
+  '''L.append(
+                        f"        else if ({hw_we} && 1'b0)"
+                    )'''),
 ]
 
 
@@ -155,9 +202,10 @@ def run(workdir):
     env = dict(os.environ)
     res = {}
     p = subprocess.run(['make', 'clean'], cwd=workdir + '/test',
-                       capture_output=True, env=env)
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     p = subprocess.run(['make', 'test'], cwd=workdir + '/test',
-                       capture_output=True, text=True, env=env, timeout=900)
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True, env=env, timeout=900)
     out = p.stdout + p.stderr
     res['exit_ok'] = (p.returncode == 0)
     res['generated'] = 'PASS: All tests passed' in out
@@ -172,7 +220,7 @@ def which_caught(workdir):
     env = dict(os.environ)
     caught = []
     subprocess.run(['make', 'clean'], cwd=workdir + '/test',
-                   capture_output=True, env=env)
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     for target, label in (('regs_8s_simple', 'gen:8s'),
                           ('regs_8a_apb', 'gen:apb'),
                           ('regs_8s_sync', 'gen:sync'),
@@ -180,9 +228,11 @@ def which_caught(workdir):
                           ('indep', 'INDEP'),
                           ('indep-apb', 'INDEP-APB'),
                           ('serial', 'serial'),
+                          ('serial-sweep', 'sweep'),
                           ('errors', 'errors')):
         p = subprocess.run(['make', target], cwd=workdir + '/test',
-                           capture_output=True, text=True, env=env, timeout=600)
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       universal_newlines=True, env=env, timeout=600)
         if p.returncode != 0:
             caught.append(label)
     return caught
@@ -228,7 +278,11 @@ def main():
         else:
             print(f"{name:<48} {', '.join(caught)}")
     print('-' * 78)
-    print(f"{len(results)-survivors}/{len(results)} killed, {survivors} survived")
+    not_applied = sum(1 for _, _, err in results if err)
+    print(f"{len(results)-survivors-not_applied}/{len(results)} killed, "
+          f"{survivors} survived, {not_applied} did not apply")
+    if survivors or not_applied:
+        sys.exit(1)
 
 
 if __name__ == '__main__':

@@ -165,6 +165,44 @@ module spi_if_tb;
         chk(got[0], 8'hE7, "2-byte read crosses into evt");
         chk(evt_cnt, 1, "2-byte read from r3 -> exactly 1 POR pulse");
 
+        // ---------------- address saturation at 0x7F -----------------
+        // A burst that runs off the top must stay at 0x7F, not wrap to 0.
+        $display("--- address saturation ---");
+        spi_open;
+        spi_byte(8'hFE, resp);       // write, addr 0x7E
+        spi_byte(8'hC1, resp);       // -> 0x7E (unmapped)
+        spi_byte(8'hC2, resp);       // -> 0x7F (unmapped)
+        spi_byte(8'hC3, resp);       // -> 0x7F again; a wrap would hit r0
+        spi_close;
+        chk(r0, 8'h11, "write burst saturates at 0x7F (r0 untouched)");
+
+        spi_open;
+        spi_byte(8'h7F, resp);       // read, addr 0x7F
+        spi_byte(8'h00, got[0]);
+        spi_byte(8'h00, got[1]);     // a wrap would return r0 here
+        spi_close;
+        chk(got[1], 8'h00, "read burst saturates at 0x7F");
+
+        // ---------------- frame aborted mid-byte ----------------------
+        // CS rising after 3 bits of a data byte must discard them; the
+        // next frame starts at bit 0 of a fresh header.
+        $display("--- CS abort mid-byte ---");
+        spi_open;
+        spi_byte(8'h81, resp);       // write, addr 1
+        for (i = 7; i >= 5; i = i - 1) begin
+            sclk = 1'b0; mosi = 1'b1; #SCK_LOW;
+            sclk = 1'b1;              #SCK_HIGH;
+        end
+        sclk = 1'b0;
+        spi_close;
+        chk(r1, 8'hA2, "partial byte discarded on CS rise");
+        spi_open;
+        spi_byte(8'h82, resp);       // write, addr 2
+        spi_byte(8'h5A, resp);
+        spi_close;
+        chk(r2, 8'h5A, "next frame realigned after mid-byte abort");
+        chk(r1, 8'hA2, "aborted frame left r1 untouched");
+
         // A reset during a read must not turn dummy bytes into writes.
         spi_open;
         spi_byte(8'h00, resp);

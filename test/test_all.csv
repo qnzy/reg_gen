@@ -9,7 +9,7 @@ status,error,1,1,RO,,Error flag
 command,start,0,0,POW1,0,Start pulse
 command,stop,1,1,POW1,0,Stop pulse
 irq_ack,ack_data,0,7,RO,,IRQ source data
-irq_ack,,,,POR,,Read pulse clears IRQs
+irq_ack,,,,POR,,Read pulse (pops the IRQ source)
 config,value,0,7,RW,0xAA,Configuration byte
 hw_ctrl,sw_cfg,0,3,RW,0x5,Software config
 hw_ctrl,hw_val,4,7,RWE,0x3,HW-writable field

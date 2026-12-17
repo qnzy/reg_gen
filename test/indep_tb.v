@@ -236,14 +236,51 @@ module indep_tb;
         wr_en = 1'b0;
         chk(hwv, 8'hC3, "held bus write does not clobber later hw write");
 
-        // RW is idempotent under a held strobe and stays level-qualified
+        // RW samples only the first data word, even if the bus changes.
         wr(8'h03, 8'hA5);
         @(posedge clk); #1;
         addr = 8'h03; wdata = 8'h3C; wr_en = 1'b1;
-        repeat (3) @(posedge clk);
+        @(posedge clk); #1; wdata = 8'h42;
+        repeat (2) @(posedge clk);
         #1; wr_en = 1'b0;
-        chk(cfg, 8'h3C, "held RW write lands");
+        chk(cfg, 8'h3C, "held RW ignores later data");
         wr(8'h03, 8'hA5);
+        chk(cfg, 8'hA5, "fresh RW strobe accepts new data");
+
+        // ---------------- held strobe across an address change -------
+        // Edge mode counts one transaction per rising edge of the strobe,
+        // whatever the address does while it stays high.  A master that
+        // holds the strobe across back-to-back accesses must use
+        // --pulse-mode level; pin the edge-mode behaviour down here.
+        $display("--- held strobe, address changes ---");
+        flg_set = 4'b0101;
+        @(posedge clk); #1;
+        flg_set = 4'b0000;
+        go_cnt = 0;
+        @(posedge clk); #1;
+        addr = 8'h01; wdata = 8'h01; wr_en = 1'b1;   // cmd.go: edge
+        @(posedge clk); #1;
+        addr = 8'h00; wdata = 8'h05;                  // irq ack: no edge
+        @(posedge clk); #1;
+        addr = 8'h03; wdata = 8'h42;                  // cfg: still no edge
+        @(posedge clk); #1;
+        wr_en = 1'b0;
+        @(posedge clk); #1;
+        chk(cfg, 8'hA5, "address change cannot start an RW write");
+        chk(go_cnt, 1, "held wr_en: POW1 at the rising edge pulses");
+        chk(flg, 4'b0101, "held wr_en: W1C ack after the edge not applied");
+        wr(8'h00, 8'h05);
+        chk(flg, 4'b0000, "flags clear after a fresh ack");
+
+        rdp_cnt = 0;
+        @(posedge clk); #1;
+        addr = 8'h03; rd_en = 1'b1;                   // cfg (no POR): edge
+        @(posedge clk); #1;
+        addr = 8'h02;                                 // st (POR): no edge
+        @(posedge clk); #1;
+        rd_en = 1'b0;
+        @(posedge clk); #1;
+        chk(rdp_cnt, 0, "held rd_en: no POR pulse without a rising edge");
 
         // ---------------- reset behaviour ----------------------------
         $display("--- reset ---");

@@ -46,6 +46,14 @@
 //                   addr+N after the final byte of a burst.  This keeps
 //                   read side effects (reg_gen POR) confined to the
 //                   addresses the master actually read.
+//                   The price is that rdata is captured about one SCLK
+//                   period BEFORE rd_en fires.  A value that changes in
+//                   that window is not sent, but the side effect still
+//                   happens: clear-on-read logic driven by the POR pulse
+//                   drops events that arrive in the window, and a FIFO
+//                   popped by it discards an entry pushed after an empty
+//                   head was captured.  See README "POR and the serial
+//                   slaves".
 //   wdata [7:0]
 //   rdata [7:0]  — combinatorial output from register block
 // =============================================================================
