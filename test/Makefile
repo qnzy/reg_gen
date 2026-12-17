@@ -107,7 +107,7 @@ clean:
 	rm -f *.vh *.h *.sim *.vcd *.log
 	rm -rf lint_out
 
-# --- 8-bit simple, level-qualified POW1/POR strobes ---
+# --- 8-bit simple, --pulse-mode level (all bus writes, POR, sync read) ---
 regs_8s_level: test_all.csv
 	@echo "==== 8-bit simple, --pulse-mode level ===="
 	$(GEN) $< $@ --pulse-mode level --testbench

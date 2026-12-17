@@ -610,11 +610,13 @@ Tests performed:
 - **POR** — reads register, verifies pulse is high for one cycle, then
   auto-clears.
 - **Held strobe** — holds `wr_en`/`rd_en` high for three cycles and
-  checks RW data changes under a held write. It also counts the resulting POW1/POR pulses and, with `--sync`, the
+  counts the resulting POW1/POR pulses and, with `--sync`, the
   `rdata_valid` pulses.  Also holds a W1C acknowledge while a new event
   arrives after the first edge, and holds a bus write to an RWE field
   while hardware writes it after the first edge: in edge mode the event
-  and the hardware value must survive.
+  and the hardware value must survive.  Finally changes the data of a
+  held RW write after the first edge: edge mode keeps the first sample,
+  level mode takes the last.
   (Simple interface only; a legal APB transfer cannot hold the strobe.)
 - **Undefined address** — reads an unallocated address, verifies 0.
 
