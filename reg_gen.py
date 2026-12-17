@@ -64,9 +64,12 @@ CSV FORMAT:
         config,value,0,7,RW,0b10101010,Full 8-bit register
 
     Rules:
-    - UTF-8 with optional BOM. Empty lines between records are ignored.
+    - UTF-8 with optional BOM. Rows with only empty or whitespace-only
+      cells are ignored, including spreadsheet rows containing just commas.
     - Header names must be nonempty and unique after trimming whitespace.
-    - Every row needs all columns, including empty trailing fields.
+    - Trailing empty cells may be omitted. Required values (including
+      resets for RW, RWE, W1C and POW1) must still be provided.
+    - Nonempty rows with more columns than the header are rejected.
     - Keep all fields of a register together. Quote fields containing commas.
     - If reg_name is empty, it inherits from the previous register
     - First field definition must have a non-empty reg_name
@@ -380,18 +383,13 @@ REQUIRED_COLUMNS = ('reg_name', 'field_name', 'lsb', 'msb', 'access', 'reset')
 
 def _csv_rows(stream):
     """Validate records before mapping names to values. Keep quoted newlines."""
-    # Keep physical lines intact inside quoted fields. A quoted empty
-    # string is a one-column record, distinct from a blank physical line.
-    try:
-        lines = stream.readlines()
-    except UnicodeDecodeError as exc:
-        raise ValueError(f"{stream.name}: invalid UTF-8 ({exc.reason})") from None
-
-    reader = csv.reader(lines, skipinitialspace=True, strict=True)
+    reader = csv.reader(stream, skipinitialspace=True, strict=True)
     header = None
     try:
         for values in reader:
-            if not values or (len(values) == 1 and not lines[reader.line_num - 1].strip()):
+            # Check complete records so blank lines and commas inside
+            # quoted multiline comments are preserved.
+            if not any(value.strip() for value in values):
                 continue
             where = f"{stream.name}, line {reader.line_num}"
             if header is None:
@@ -410,14 +408,16 @@ def _csv_rows(stream):
                     raise ValueError(f"{where}: missing required CSV columns {missing}")
                 continue
 
-            if len(values) != len(header):
-                hint = ("Keep trailing commas for empty fields."
-                        if len(values) < len(header) else
-                        "Quote fields containing commas.")
+            if len(values) > len(header):
                 raise ValueError(
-                    f"{where}: expected {len(header)} columns, got {len(values)}. {hint}"
+                    f"{where}: expected at most {len(header)} columns, got "
+                    f"{len(values)}. Quote fields containing commas."
                 )
+            # Spreadsheet exports can omit trailing empty cells.
+            values.extend([""] * (len(header) - len(values)))
             yield where, dict(zip(header, values))
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{stream.name}: invalid UTF-8 ({exc.reason})") from None
     except csv.Error as exc:
         raise ValueError(
             f"{stream.name}, line {reader.line_num}: malformed CSV: {exc}"
