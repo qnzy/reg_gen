@@ -39,7 +39,7 @@ CSV FORMAT:
     Required columns (in any order):
         reg_name, field_name, lsb, msb, access, reset
 
-    Optional column (ignored by generator):
+    Optional column for HTML documentation:
         comments
 
     Column Descriptions:
@@ -54,7 +54,7 @@ CSV FORMAT:
     Example CSV (8-bit):
         reg_name,field_name,lsb,msb,access,reset,comments
         control,enable,0,0,RW,0,Enable bit
-        control,mode,1,3,RWE,0x5,3-bit mode, HW-writable
+        control,mode,1,3,RWE,0x5,"3-bit mode, HW-writable"
         ,interrupt_en,7,7,RW,1,Inherits 'control' register
         status,ready,0,0,RO,,Ready status flag
         status,error,1,1,RO,,Error flag
@@ -64,7 +64,10 @@ CSV FORMAT:
         config,value,0,7,RW,0b10101010,Full 8-bit register
 
     Rules:
-    - Empty lines are ignored
+    - UTF-8 with optional BOM. Empty lines between records are ignored.
+    - Header names must be nonempty and unique after trimming whitespace.
+    - Every row needs all columns, including empty trailing fields.
+    - Keep all fields of a register together. Quote fields containing commas.
     - If reg_name is empty, it inherits from the previous register
     - First field definition must have a non-empty reg_name
     - lsb and msb are bit indices (0 to data_width-1), lsb <= msb
@@ -372,52 +375,81 @@ class Register:
 # CSV parsing
 # ============================================================================
 
+REQUIRED_COLUMNS = ('reg_name', 'field_name', 'lsb', 'msb', 'access', 'reset')
+
+
+def _csv_rows(stream):
+    """Validate records before mapping names to values. Keep quoted newlines."""
+    # Keep physical lines intact inside quoted fields. A quoted empty
+    # string is a one-column record, distinct from a blank physical line.
+    try:
+        lines = stream.readlines()
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{stream.name}: invalid UTF-8 ({exc.reason})") from None
+
+    reader = csv.reader(lines, skipinitialspace=True, strict=True)
+    header = None
+    try:
+        for values in reader:
+            if not values or (len(values) == 1 and not lines[reader.line_num - 1].strip()):
+                continue
+            where = f"{stream.name}, line {reader.line_num}"
+            if header is None:
+                header = [name.strip() for name in values]
+                if len(header) == 1 and (';' in header[0] or '\t' in header[0]):
+                    raise ValueError(f"{where}: expected comma-delimited CSV")
+                seen = set()
+                for i, name in enumerate(header, 1):
+                    if not name:
+                        raise ValueError(f"{where}: empty column name at position {i}")
+                    if name in seen:
+                        raise ValueError(f"{where}: duplicate column name {name!r}")
+                    seen.add(name)
+                missing = [name for name in REQUIRED_COLUMNS if name not in seen]
+                if missing:
+                    raise ValueError(f"{where}: missing required CSV columns {missing}")
+                continue
+
+            if len(values) != len(header):
+                hint = ("Keep trailing commas for empty fields."
+                        if len(values) < len(header) else
+                        "Quote fields containing commas.")
+                raise ValueError(
+                    f"{where}: expected {len(header)} columns, got {len(values)}. {hint}"
+                )
+            yield where, dict(zip(header, values))
+    except csv.Error as exc:
+        raise ValueError(
+            f"{stream.name}, line {reader.line_num}: malformed CSV: {exc}"
+        ) from None
+
+    if header is None:
+        raise ValueError(f"{stream.name}: CSV file is empty (no header)")
+
+
 def parse_csv(csv_file, data_width):
     """Parse CSV and return ordered list of Register objects."""
     registers = OrderedDict()
     current_reg_name = None
 
     with open(csv_file, 'r', encoding='utf-8-sig', newline='') as f:
-        # Filter blank lines before handing to DictReader
-        lines = [line for line in f if line.strip()]
-
-        if not lines:
-            raise ValueError("CSV file is empty")
-
-        reader = csv.DictReader(lines, skipinitialspace=True)
-
-        # Normalize headers
-        if reader.fieldnames:
-            reader.fieldnames = [h.strip() for h in reader.fieldnames]
-
-        required = {'reg_name', 'field_name', 'lsb', 'msb', 'access', 'reset'}
-        present = set(reader.fieldnames or [])
-        missing = required - present
-        if missing:
-            raise ValueError(f"Missing required CSV columns: {missing}")
-
-        for row_num, row in enumerate(reader, start=2):
-            # DictReader collects fields beyond the header under None.
-            # The usual cause is an unquoted comma in the comment column,
-            # which would otherwise silently truncate the text.
-            if row.get(None):
-                raise ValueError(
-                    f"Row {row_num}: more fields than the header declares. "
-                    f"A comment containing a comma must be quoted, e.g. "
-                    f'"3-bit mode, hardware-writable"'
-                )
-
+        for where, row in _csv_rows(f):
             reg_name = (row.get('reg_name') or '').strip()
 
             if reg_name:
                 try:
                     check_name_chars(reg_name, 'register name')
                 except ValueError as e:
-                    raise ValueError(f"Row {row_num}: {e}")
+                    raise ValueError(f"{where}: {e}")
+                if reg_name != current_reg_name and reg_name in registers:
+                    raise ValueError(
+                        f"{where}: register {reg_name!r} appears non-contiguously. "
+                        "Keep all fields of each register together."
+                    )
                 current_reg_name = reg_name
             elif current_reg_name is None:
                 raise ValueError(
-                    f"Row {row_num}: first field must have a non-empty reg_name"
+                    f"{where}: first field must have a non-empty reg_name"
                 )
             reg_name = current_reg_name
 
@@ -431,7 +463,7 @@ def parse_csv(csv_file, data_width):
             comment = (row.get('comments') or '').strip()
             # Checked here, not only when --html is requested, so that
             # adding --html later cannot break a CSV that worked.
-            check_comment_markup(comment, f"Row {row_num}")
+            check_comment_markup(comment, f"{where}")
 
             lsb_str = (row.get('lsb') or '').strip()
             msb_str = (row.get('msb') or '').strip()
@@ -442,17 +474,17 @@ def parse_csv(csv_file, data_width):
                 # POR: field_name, lsb, msb, reset must be empty
                 if field_name:
                     raise ValueError(
-                        f"Row {row_num}: POR must have empty "
+                        f"{where}: POR must have empty "
                         f"field_name (POR is a register-level attribute)"
                     )
                 if lsb_str or msb_str:
                     raise ValueError(
-                        f"Row {row_num}: POR must have empty "
+                        f"{where}: POR must have empty "
                         f"lsb and msb (range is always [0:{data_width-1}])"
                     )
                 if reset_str:
                     raise ValueError(
-                        f"Row {row_num}: POR must have empty "
+                        f"{where}: POR must have empty "
                         f"reset (no storage)"
                     )
                 lsb = None
@@ -462,15 +494,15 @@ def parse_csv(csv_file, data_width):
             else:
                 if not field_name:
                     raise ValueError(
-                        f"Row {row_num}: field_name cannot be empty"
+                        f"{where}: field_name cannot be empty"
                     )
                 try:
                     check_name_chars(field_name, 'field name')
                 except ValueError as e:
-                    raise ValueError(f"Row {row_num}: {e}")
+                    raise ValueError(f"{where}: {e}")
                 if field_name in RESERVED_FIELD_NAMES:
                     raise ValueError(
-                        f"Row {row_num}: field name '{field_name}' is "
+                        f"{where}: field name '{field_name}' is "
                         f"reserved by the generator (POR port name)"
                     )
                 try:
@@ -478,52 +510,51 @@ def parse_csv(csv_file, data_width):
                     msb = int(msb_str)
                 except ValueError:
                     raise ValueError(
-                        f"Row {row_num}: lsb/msb must be integers"
+                        f"{where}: lsb/msb must be integers"
                     )
 
                 if access_up == 'RO':
                     if reset_str:
                         raise ValueError(
-                            f"Row {row_num}: RO field '{field_name}' must "
+                            f"{where}: RO field '{field_name}' must "
                             f"have empty reset (no storage)"
                         )
                     reset_str = '0'  # internal default
                 elif access_up == 'POW1':
                     if not reset_str:
                         raise ValueError(
-                            f"Row {row_num}: POW1 field '{field_name}' must "
+                            f"{where}: POW1 field '{field_name}' must "
                             f"have reset = 0"
                         )
                     try:
                         rst_val = int(reset_str, 0)
                     except ValueError:
                         raise ValueError(
-                            f"Row {row_num}: POW1 field '{field_name}' must "
+                            f"{where}: POW1 field '{field_name}' must "
                             f"have reset = 0"
                         )
                     if rst_val != 0:
                         raise ValueError(
-                            f"Row {row_num}: POW1 field '{field_name}' must "
+                            f"{where}: POW1 field '{field_name}' must "
                             f"have reset = 0 (got {reset_str})"
                         )
                 else:
                     # RW, W1C: reset is required
                     if not reset_str:
                         raise ValueError(
-                            f"Row {row_num}: field '{field_name}' requires "
+                            f"{where}: field '{field_name}' requires "
                             f"a reset value"
                         )
 
             try:
                 field = Field(field_name, lsb, msb, access, reset_str,
                               data_width, comment)
+                registers[reg_name].add_field(field)
             except ValueError as e:
-                raise ValueError(f"Row {row_num}: {e}")
-
-            registers[reg_name].add_field(field)
+                raise ValueError(f"{where}: {e}")
 
     if not registers:
-        raise ValueError("CSV file contains no register definitions")
+        raise ValueError(f"{csv_file}: CSV file contains no register definitions")
 
     return list(registers.values())
 
